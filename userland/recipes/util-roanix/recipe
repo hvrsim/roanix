@@ -1,36 +1,25 @@
 #! /bin/sh
 
 version=0.1
-revision=33
-source_dir="util-roanix"
-hostdeps="gcc-host binutils"
-deps="sys-libs"
-
-configure() {
-    cp -a "${source_dir}"/. .
-}
-
-build() {
-    make \
-        CC="${OS_TRIPLET}-gcc" \
-        CFLAGS="${TARGET_CFLAGS}" \
-        LDFLAGS="${TARGET_LDFLAGS}" \
-        -j"${parallelism}"
-}
+revision=39
+deps="sys-libs python"
 
 package() {
-    install -Dm755 dmesg "${dest_dir}/usr/bin/dmesg"
-    install -Dm644 roanix-root "${dest_dir}/etc/roanix-root"
+    root_marker=roanix-root
+    printf '%s\n' 'roanix ext4 system root' > "${root_marker}"
+    install -Dm644 "${root_marker}" "${dest_dir}/etc/roanix-root"
     install -Dm644 "${recipe_dir}/passwd" "${dest_dir}/etc/passwd"
     install -Dm644 "${recipe_dir}/group" "${dest_dir}/etc/group"
-    install -Dm644 roanix-root "${dest_dir}/dev/.roanix-keep"
-    install -Dm644 roanix-root "${dest_dir}/tmp/.roanix-keep"
+    install -Dm644 "${root_marker}" "${dest_dir}/dev/.roanix-keep"
+    install -Dm644 "${root_marker}" "${dest_dir}/tmp/.roanix-keep"
     # API filesystems must have mount points before the read-only root is used.
     for directory in proc sys sys/fs/cgroup run; do
-        install -Dm644 roanix-root "${dest_dir}/${directory}/.roanix-keep"
+        install -Dm644 "${root_marker}" "${dest_dir}/${directory}/.roanix-keep"
     done
 
-    install -d -m755 "${dest_dir}/sbin"
+    install -d -m755 "${dest_dir}/sbin" "${dest_dir}/usr/bin"
+    install -m755 "${recipe_dir}/dmesg.py" "${dest_dir}/sbin/dmesg"
+    ln -s ../../sbin/dmesg "${dest_dir}/usr/bin/dmesg"
     ln -s ../usr/lib/systemd/systemd "${dest_dir}/sbin/init"
 
     # Canonical executable and runtime paths for the native image.

@@ -160,6 +160,6 @@ pub fn init() {
     let filesystem = tmpfs::Tmpfs::new().expect("fs: failed to create root tmpfs");
     vfs::init_root(filesystem).expect("fs: failed to mount root filesystem");
     devfs::mount_global().expect("fs: failed to mount devfs");
-    crate::sys::klog::dev::register().expect("fs: failed to publish kernel log devices");
+    crate::sys::klog::register_device().expect("fs: failed to publish /dev/kmsg");
     debug!("mounted kernel tmpfs on / and devfs on /dev");
 }

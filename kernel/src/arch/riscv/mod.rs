@@ -206,8 +206,8 @@ pub fn irqset(enable: bool) {
 
 /// Initializes the bootstrap hart and early debug output.
 pub fn init_boot_cpu() {
+    klog::enable_console();
     init_cpu(&raw const BSP_CORE_LOCAL);
-    klog::register_sink(console_write);
 }
 
 /// Initializes global RISC-V platform facilities that require memory services.

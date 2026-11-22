@@ -48,7 +48,7 @@ unsafe extern "C" fn shim_log(level: u32, module: *const c_char, message: *const
     let Ok(text) = (unsafe { borrow_str(message) }) else {
         return;
     };
-    klog::emit(level, name, "", 0, text.as_bytes(), 0);
+    klog::emit(level, name, format_args!("{text}"));
 }
 
 fn layout(size: usize, align: usize) -> Option<core::alloc::Layout> {
@@ -1753,7 +1753,7 @@ unsafe extern "C" fn shim_klog_set_console_level(level: u32) -> u32 {
 /// Converts a severity supplied by a driver, saturating at the least severe
 /// level rather than rejecting the call.
 fn clamp_level(level: u32) -> klog::Level {
-    klog::Level::from_raw(level.min(u32::from(klog::LEVEL_COUNT) - 1) as u8)
+    klog::Level::from_raw(level.min(u32::from(klog::Level::Trace.as_raw())) as u8)
 }
 
 // --- Sleepable mutexes ------------------------------------------------------

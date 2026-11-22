@@ -47,7 +47,7 @@ unsafe extern "C" fn rmain() -> ! {
     sys::cmdline::init();
     arch::init_boot_cpu();
 
-    info!(target: "boot", "welcome to roanix!");
+    info!("welcome to roanix!");
 
     let boot_time_ns = sys::firmware::boot_time_ns();
     let initramfs = sys::initramfs::archive().expect("boot: no initramfs supplied by Limine");
@@ -65,7 +65,7 @@ unsafe extern "C" fn rmain() -> ! {
 
     #[cfg(target_arch = "riscv64")]
     if let Some(source) = sys::firmware::dtb_source() {
-        info!(target: "boot", "device tree source: {source}");
+        info!("device tree source: {source}");
     }
 
     sys::sched::bootstrap(move || init_thread(initramfs));
@@ -104,10 +104,9 @@ fn init_thread(initramfs: &[u8]) {
         }
     }
 
-    // The console is the user's terminal from here on. Routine kernel chatter
-    // would fight with the shell for it, so only failures stay on screen while
-    // the full log remains available through /dev/klog and dmesg.
+    // Keep the user's terminal quiet and retain runtime diagnostics in /dev/kmsg.
     sys::klog::set_console_level(sys::klog::Level::Error);
+    sys::klog::set_record_level(sys::klog::Level::Debug);
 }
 
 /// Waits for the configured block device before replacing the bootstrap root.

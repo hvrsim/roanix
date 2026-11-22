@@ -633,7 +633,7 @@ pub(crate) fn start_secondary_cpus() {
         spin_loop();
     }
 
-    info!("all {} CPU(s) online", state.cpu_count());
+    info!("all {} CPU(s) online!", state.cpu_count());
 }
 
 /// Returns the number of CPUs known to the kernel.

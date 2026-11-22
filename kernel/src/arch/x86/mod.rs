@@ -89,8 +89,8 @@ fn dbgcon_init() {
 /// Initializes the bootstrap processor and early debug output.
 pub fn init_boot_cpu() {
     dbgcon_init();
+    klog::enable_console();
     init_cpu(&raw const BSP_CORE_LOCAL);
-    klog::register_sink(console_write);
 }
 
 /// Initializes global x86 platform facilities that require memory services.

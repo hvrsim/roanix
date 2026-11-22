@@ -789,7 +789,7 @@ fn bootstrap_clocks() {
 
     let (whole, frac, unit) = format_frequency(registered_clocksource().source.frequency_hz());
     info!(
-        "clocksource {} at {}.{:02} {}, event timer {}",
+        "using {} ({}.{:02} {}) + {}",
         registered_clocksource().source.name(),
         whole,
         frac,

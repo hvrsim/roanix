@@ -16,7 +16,7 @@ use alloc::{
 };
 use core::{fmt, str};
 
-use log::info;
+use log::debug;
 
 use crate::fs::{
     self,
@@ -312,7 +312,7 @@ pub(crate) fn populate(bytes: &[u8]) -> Result<usize> {
     }
 
     resolve_hard_links(pending_links)?;
-    info!("imported {count} initramfs entries");
+    debug!("imported {count} initramfs entries");
     Ok(count)
 }
 
