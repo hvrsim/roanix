@@ -19,7 +19,7 @@ use core::{
 };
 use ddk::{
     Device, DeviceRegistration, Dma, Error, Event, Irq, Mmio, OwnedEvent, Result, TicketLock,
-    Worker,
+    Worker, usb,
 };
 
 /// Time limit for controller commands and USB control requests.

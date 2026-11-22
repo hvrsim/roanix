@@ -16,7 +16,7 @@ use crate::{
 };
 use alloc::{ffi::CString, format, sync::Arc, vec::Vec};
 use core::{ptr, sync::atomic::Ordering};
-use ddk::{Bus, DeviceBuilder, Error, Result};
+use ddk::{Bus, DeviceBuilder, Error, Result, usb};
 
 /// USB descriptor values needed to configure one xHCI endpoint.
 #[derive(Clone, Copy, Default)]

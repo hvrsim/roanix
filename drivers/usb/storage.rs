@@ -23,11 +23,11 @@ extern crate alloc;
 
 use alloc::{boxed::Box, ffi::CString, format, sync::Arc, vec::Vec};
 use core::{ffi::c_void, ptr};
+use ddk::usb::{self, Bulk, Host};
 use ddk::{
     BlockRegistration, Bus, Device, DriverRegistration, Error, Module, Mutex, Result, TicketLock,
     raw,
 };
-use usb::{Bulk, Host};
 
 const CBW_SIGNATURE: [u8; 4] = *b"USBC";
 const CSW_SIGNATURE: [u8; 4] = *b"USBS";

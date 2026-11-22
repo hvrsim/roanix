@@ -1,8 +1,7 @@
 //! Shares the USB host service contract and retained bindings with USB class drivers.
 
-#![no_std]
+use crate::{Device, Error, Result, TypedInterface, raw};
 use core::{ffi::c_void, mem::size_of};
-use ddk::{Device, Error, Result, TypedInterface, raw};
 
 /// Service name for control and interrupt transfers.
 pub const HOST_INTERFACE: &core::ffi::CStr = c"usb.host";
@@ -36,12 +35,12 @@ impl Host {
                 HOST_INTERFACE,
                 1,
                 1,
-                ddk::IFACE_MAY_SLEEP | ddk::IFACE_CONCURRENT,
+                crate::IFACE_MAY_SLEEP | crate::IFACE_CONCURRENT,
             )
         }?;
 
         if binding.ops().size < size_of::<HostOps>() as u32 {
-            return Err(Error::from_status(ddk::ENOTSUP));
+            return Err(Error::from_status(crate::ENOTSUP));
         }
 
         Ok(Self(binding))
@@ -92,12 +91,14 @@ impl Host {
 /// Converts the provider's signed completion value to a bounded byte count.
 fn count(value: i64, capacity: usize) -> Result<usize> {
     if value < 0 {
-        return Err(Error::from_status(i32::try_from(value).unwrap_or(ddk::EIO)));
+        return Err(Error::from_status(
+            i32::try_from(value).unwrap_or(crate::EIO),
+        ));
     }
     usize::try_from(value)
         .ok()
         .filter(|count| *count <= capacity)
-        .ok_or(Error::from_status(ddk::EIO))
+        .ok_or(Error::from_status(crate::EIO))
 }
 
 /// Service name for bulk transfers and halt recovery.
@@ -140,12 +141,12 @@ impl Bulk {
                 BULK_INTERFACE,
                 1,
                 1,
-                ddk::IFACE_MAY_SLEEP | ddk::IFACE_CONCURRENT,
+                crate::IFACE_MAY_SLEEP | crate::IFACE_CONCURRENT,
             )
         }?;
 
         if binding.ops().size < size_of::<BulkOps>() as u32 {
-            return Err(Error::from_status(ddk::ENOTSUP));
+            return Err(Error::from_status(crate::ENOTSUP));
         }
 
         Ok(Self(binding))
@@ -192,7 +193,7 @@ impl Bulk {
     pub fn clear_halt(&self, device: Device, input: bool) -> Result<()> {
         // SAFETY: the binding and device remain live for the synchronous call.
         let status = unsafe { (self.0.ops().clear_halt)(self.0.context(), device.as_raw(), input) };
-        if status == ddk::OK {
+        if status == crate::OK {
             Ok(())
         } else {
             Err(Error::from_status(status))

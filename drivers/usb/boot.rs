@@ -17,7 +17,7 @@ use core::{
     ptr,
     sync::atomic::{AtomicBool, Ordering},
 };
-use ddk::{Bus, Device, DriverRegistration, Error, Result, TicketLock, Worker, raw};
+use ddk::{Bus, Device, DriverRegistration, Error, Result, TicketLock, Worker, evdev, raw, usb};
 
 const MAX_REPORT: usize = 1024;
 

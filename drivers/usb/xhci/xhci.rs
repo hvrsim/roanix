@@ -33,7 +33,7 @@ use core::{
 };
 use ddk::{
     Bus, BusRegistration, Device, DriverRegistration, Error, InterfacePublication, Irq, Module,
-    Result, TicketLock, Worker, raw,
+    Result, TicketLock, Worker, raw, usb,
 };
 use port::{EndpointDescriptor, Payload};
 

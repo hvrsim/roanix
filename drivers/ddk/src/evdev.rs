@@ -11,14 +11,13 @@
 //! be removed. Drivers serialize publication and removal for each endpoint.
 //!
 
-#![no_std]
-#![allow(unsafe_code, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#![allow(clippy::cast_sign_loss)]
 
+use crate::{Error, Event, OwnedEvent, Result, TicketLock, devfs, raw};
 use core::{
     ffi::{CStr, c_void},
     ptr,
 };
-use ddk::{Error, Event, OwnedEvent, Result, TicketLock, devfs, raw};
 
 const READERS: usize = 8;
 const QUEUE: usize = 256;
@@ -270,11 +269,11 @@ impl Endpoint {
 
                 // SAFETY: this static endpoint outlives the node and its callbacks.
                 match unsafe { devfs::create_character(directory, name, 0o600, &ops) } {
-                    Err(error) if error.status() == ddk::EEXIST => None,
+                    Err(error) if error.status() == crate::EEXIST => None,
                     result => Some(result),
                 }
             })
-            .unwrap_or(Err(Error::from_status(ddk::ENOSPC)));
+            .unwrap_or(Err(Error::from_status(crate::ENOSPC)));
 
         let mut state = self.state.lock_irqsave();
         match node {
@@ -360,7 +359,7 @@ impl Endpoint {
 
 /// Encodes a timestamped event in the native evdev wire layout.
 fn event_record(kind: u16, code: u16, value: i32) -> [u8; RECORD] {
-    let now = ddk::monotonic_ns();
+    let now = crate::monotonic_ns();
     let mut bytes = [0; RECORD];
     bytes[..8].copy_from_slice(&(now / 1_000_000_000).to_ne_bytes());
     bytes[8..16].copy_from_slice(&((now / 1000) % 1_000_000).to_ne_bytes());
@@ -391,7 +390,7 @@ unsafe extern "C" fn open(context: *mut c_void, _: u32, out: *mut usize) -> i32 
     let index = {
         let mut state = endpoint.state.lock_irqsave();
         if !state.online {
-            return ddk::ENODEV;
+            return crate::ENODEV;
         }
 
         let Some(index) = state
@@ -399,7 +398,7 @@ unsafe extern "C" fn open(context: *mut c_void, _: u32, out: *mut usize) -> i32 
             .iter()
             .position(|reader| reader.event.is_none())
         else {
-            return ddk::ENOSPC;
+            return crate::ENOSPC;
         };
 
         let reader = &mut state.readers[index];
@@ -412,7 +411,7 @@ unsafe extern "C" fn open(context: *mut c_void, _: u32, out: *mut usize) -> i32 
 
     // SAFETY: the node ABI supplies a writable output word.
     unsafe { out.write(index) };
-    ddk::OK
+    crate::OK
 }
 
 /// Releases the reader slot and revokes its event.
@@ -444,14 +443,14 @@ unsafe extern "C" fn read(
     }
 
     if length < RECORD || index >= READERS {
-        return i64::from(ddk::EINVAL);
+        return i64::from(crate::EINVAL);
     }
 
     // SAFETY: devfs passes the publishing endpoint as the context.
     let endpoint = unsafe { endpoint(context) };
 
     // SAFETY: devfs supplies an exclusive, initialized kernel buffer.
-    let output = match unsafe { ddk::output_bytes(out, length) } {
+    let output = match unsafe { crate::output_bytes(out, length) } {
         Ok(output) => output,
         Err(error) => return i64::from(error.status()),
     };
@@ -460,16 +459,16 @@ unsafe extern "C" fn read(
         let event = {
             let mut state = endpoint.state.lock_irqsave();
             if !state.online {
-                return i64::from(ddk::ENODEV);
+                return i64::from(crate::ENODEV);
             }
 
             let reader = &mut state.readers[index];
             if reader.revoked {
-                return i64::from(ddk::ENODEV);
+                return i64::from(crate::ENODEV);
             }
 
             let Some(event) = reader.event.as_ref().map(OwnedEvent::event) else {
-                return i64::from(ddk::EINVAL);
+                return i64::from(crate::EINVAL);
             };
 
             if reader.length != 0 {
@@ -484,8 +483,8 @@ unsafe extern "C" fn read(
             event
         };
 
-        if flags & ddk::OPEN_NONBLOCK != 0 {
-            return i64::from(ddk::EAGAIN);
+        if flags & crate::OPEN_NONBLOCK != 0 {
+            return i64::from(crate::EAGAIN);
         }
 
         if let Err(error) = event.wait() {
@@ -507,11 +506,11 @@ unsafe extern "C" fn poll(
     let reader = state.readers.get(index);
 
     if !state.online || reader.is_some_and(|reader| reader.revoked) {
-        return i64::from(ddk::POLL_HUP);
+        return i64::from(crate::POLL_HUP);
     }
 
     if reader.is_some_and(|reader| reader.length != 0) {
-        i64::from(requested & (ddk::POLL_IN | ddk::POLL_RDNORM))
+        i64::from(requested & (crate::POLL_IN | crate::POLL_RDNORM))
     } else {
         0
     }
@@ -540,28 +539,28 @@ unsafe extern "C" fn ioctl(
     length: usize,
 ) -> i64 {
     if (request >> 8) & 0xff != u64::from(b'E') {
-        return i64::from(ddk::ENOTTY);
+        return i64::from(crate::ENOTTY);
     }
 
     // SAFETY: devfs passes the publishing endpoint as the context.
     let endpoint = unsafe { endpoint(context) };
     let mut state = endpoint.state.lock_irqsave();
     if !state.online {
-        return i64::from(ddk::ENODEV);
+        return i64::from(crate::ENODEV);
     }
 
     let Some(reader) = state.readers.get_mut(index) else {
-        return i64::from(ddk::EINVAL);
+        return i64::from(crate::EINVAL);
     };
 
     if reader.revoked {
-        return i64::from(ddk::ENODEV);
+        return i64::from(crate::ENODEV);
     }
 
     if request == EVIOCREVOKE {
         // EVIOCREVOKE takes an immediate argument.
         if value != 0 {
-            return i64::from(ddk::EINVAL);
+            return i64::from(crate::EINVAL);
         }
         reader.revoked = true;
         reader.length = 0;
@@ -573,7 +572,7 @@ unsafe extern "C" fn ioctl(
     }
 
     // SAFETY: the node ABI provides length bytes of initialized kernel storage.
-    let output = match unsafe { ddk::output_bytes(buffer, length) } {
+    let output = match unsafe { crate::output_bytes(buffer, length) } {
         Ok(output) => output,
         Err(error) => return i64::from(error.status()),
     };
@@ -599,7 +598,7 @@ unsafe extern "C" fn ioctl(
         0x21 => &state.keys,
         0x22 => &state.relative,
         0x20..=0x3f | 0x09 | 0x19 => &[],
-        _ => return i64::from(ddk::ENOTTY),
+        _ => return i64::from(crate::ENOTTY),
     };
 
     let count = source.len().min(length);

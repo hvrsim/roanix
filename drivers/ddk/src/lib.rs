@@ -28,9 +28,11 @@
     clippy::not_unsafe_ptr_arg_deref
 )]
 
+pub mod evdev;
 mod mutex;
 pub use mutex::{Mutex, MutexGuard};
 pub mod pci;
+pub mod usb;
 
 extern crate alloc;
 

@@ -1,9 +1,5 @@
 [workspace]
-members = [
-    "ddk",
-    "input/evdev",
-    "usb/usb",
-]
+members = ["ddk"]
 resolver = "3"
 
 [package]
@@ -66,8 +62,6 @@ path = "usb/storage.rs"
 
 [dependencies]
 ddk = { path = "ddk" }
-evdev = { path = "input/evdev" }
-usb = { path = "usb/usb" }
 
 [build-dependencies]
 ddk = { path = "ddk", features = ["module-build"] }

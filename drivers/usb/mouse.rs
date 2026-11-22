@@ -15,7 +15,7 @@ extern crate alloc;
 mod boot;
 
 use core::ptr;
-use ddk::{Module, Result, raw};
+use ddk::{Module, Result, evdev, raw};
 
 static SLOTS: [boot::Slot; 8] = [const { boot::Slot::new(c"USB HID mouse") }; 8];
 static DRIVER: boot::Driver = boot::Driver::new(&SLOTS, 3, publish, report);

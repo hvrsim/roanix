@@ -7,23 +7,7 @@ name = "ddk"
 version = "1.0.0"
 
 [[package]]
-name = "evdev"
-version = "1.0.0"
-dependencies = [
- "ddk",
-]
-
-[[package]]
 name = "roanix-drivers"
-version = "1.0.0"
-dependencies = [
- "ddk",
- "evdev",
- "usb",
-]
-
-[[package]]
-name = "usb"
 version = "1.0.0"
 dependencies = [
  "ddk",

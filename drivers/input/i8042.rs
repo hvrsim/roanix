@@ -17,7 +17,9 @@
 #![allow(unsafe_code)]
 
 use core::{ffi::c_void, ptr};
-use ddk::{Bus, Device, DriverRegistration, Error, Irq, Module, Mutex, Result, TicketLock, raw};
+use ddk::{
+    Bus, Device, DriverRegistration, Error, Irq, Module, Mutex, Result, TicketLock, evdev, raw,
+};
 
 const DATA_PORT: u16 = 0x60;
 const STATUS_PORT: u16 = 0x64;
