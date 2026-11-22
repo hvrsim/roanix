@@ -1,0 +1,19 @@
+diff --git a/lib/localeinfo.c b/lib/localeinfo.c
+--- a/lib/localeinfo.c
++++ b/lib/localeinfo.c
+@@ -94,9 +94,14 @@
+ void
+ init_localeinfo (struct localeinfo *localeinfo)
+ {
++  localeinfo->using_utf8 = is_using_utf8 ();
++#ifdef __roanix__
++  /* mlibc supports ASCII and UTF-8 but defines MB_CUR_MAX as a constant 4.  */
++  localeinfo->multibyte = localeinfo->using_utf8;
++#else
+   localeinfo->multibyte = MB_CUR_MAX > 1;
++#endif
+   localeinfo->simple = using_simple_locale (localeinfo->multibyte);
+-  localeinfo->using_utf8 = is_using_utf8 ();
+ 
+   for (int i = CHAR_MIN; i <= CHAR_MAX; i++)
+     {

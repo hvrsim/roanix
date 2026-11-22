@@ -1,0 +1,30 @@
+#! /bin/sh
+
+version=3.12
+revision=1
+tarball_url="https://ftp.gnu.org/gnu/grep/grep-${version}.tar.xz"
+tarball_blake2b="93d06bce04793f4b4c94d92febc6092f669e50e1bfc1bef3c911a2ca322560bdab8619e88a05a4d6ea4908b2d01da1926a99a22eecc513bd48b8957984bdfa12"
+hostdeps="gcc-host pkg-config"
+deps="sys-libs pcre2"
+
+# The upstream gnulib test suite has no mlibc locale adapter.
+grep_subdirs="po lib doc src"
+
+prepare() {
+    autotools_recursive_regen
+}
+
+configure() {
+    gl_cv_host_operating_system="Roanix" \
+    autotools_configure --enable-perl-regexp
+}
+
+build() {
+    make -j"${parallelism}" SUBDIRS="${grep_subdirs}"
+}
+
+package() {
+    make install DESTDIR="${dest_dir}" SUBDIRS="${grep_subdirs}"
+
+    post_package_strip
+}
