@@ -1,3 +1,29 @@
+diff --git kmscon-clean/meson.build kmscon-workdir/meson.build
+index f34baa6..dddffda 100644
+--- kmscon-clean/meson.build
++++ kmscon-workdir/meson.build
+@@ -41,11 +41,16 @@ libexecdir = get_option('libexecdir') / meson.project_name()
+ mandir = get_option('mandir')
+ moduledir = get_option('libdir') / meson.project_name()
+ 
+-systemd_deps = dependency('systemd', required: false)
+-systemdsystemunitdir = systemd_deps.get_variable(
+-    'systemdsystemunitdir',
+-    default_value: 'lib/systemd/system',
+-)
++if host_machine.system() == 'roanix'
++    # The cross pkg-config lookup prefixes paths with the build sysroot.
++    systemdsystemunitdir = get_option('libdir') / 'systemd/system'
++else
++    systemd_deps = dependency('systemd', required: false)
++    systemdsystemunitdir = systemd_deps.get_variable(
++        'systemdsystemunitdir',
++        default_value: 'lib/systemd/system',
++    )
++endif
+ 
+ #
+ # Required dependencies
 diff --git kmscon-clean/src/input/input.c kmscon-workdir/src/input/input.c
 index 328842c..76f8779 100644
 --- kmscon-clean/src/input/input.c

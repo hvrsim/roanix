@@ -50,6 +50,7 @@ enum Node {
     Cgroups,
     Cmdline,
     Process(usize),
+    ProcessCmdline(usize),
     Executable(usize),
     Status(usize),
     Cgroup(usize),
@@ -76,6 +77,7 @@ impl Node {
             Self::Cgroups => (0, 5),
             Self::Cmdline => (0, 6),
             Self::Process(pid) => (pid, 1),
+            Self::ProcessCmdline(pid) => (pid, 9),
             Self::Executable(pid) => (pid, 8),
             Self::Status(pid) => (pid, 2),
             Self::Cgroup(pid) => (pid, 7),
@@ -103,6 +105,7 @@ impl Node {
     fn process(self) -> Option<usize> {
         match self {
             Self::Process(pid)
+            | Self::ProcessCmdline(pid)
             | Self::Executable(pid)
             | Self::Status(pid)
             | Self::Cgroup(pid)
@@ -190,13 +193,17 @@ impl ProcNode {
         Ok(())
     }
 
-    fn contents(&self) -> Result<Vec<u8>> {
+    fn contents(&self) -> Result<Arc<[u8]>> {
         self.ensure_exists()?;
-        match self.node {
+        let bytes = match self.node {
             Node::Cmdline => {
                 let mut bytes = crate::sys::cmdline::get().to_vec();
                 bytes.push(b'\n');
                 Ok(bytes)
+            }
+            Node::ProcessCmdline(pid) => {
+                let process = proc::find(pid).ok_or(Error::NotFound)?;
+                return Ok(process.command_line().unwrap_or_default());
             }
             Node::Filesystems => Ok(
                 b"nodev\ttmpfs\nnodev\tdevfs\nnodev\tproc\nnodev\tsysfs\nnodev\tcgroup2\n\text4\n\tvfat\n"
@@ -240,7 +247,8 @@ impl ProcNode {
                 Ok(bytes)
             }
             _ => Err(Error::InvalidArgument),
-        }
+        }?;
+        Ok(bytes.into())
     }
 
     fn children(&self) -> Result<Vec<(Vec<u8>, Node, u64)>> {
@@ -273,6 +281,7 @@ impl ProcNode {
                     (b"mounts", Node::Mounts(pid)),
                     (b"fd", Node::Fds(pid)),
                     (b"fdinfo", Node::FdInfo(pid)),
+                    (b"cmdline", Node::ProcessCmdline(pid)),
                 ] {
                     entries.push((name.to_vec(), node, entries.len() as u64 + 3));
                 }
@@ -339,7 +348,7 @@ impl VnodeOps for ProcNode {
         if self.node.kind() == VnodeKind::Directory {
             return Ok(0);
         }
-        let contents: Arc<[u8]> = self.contents()?.into();
+        let contents = self.contents()?;
         let filesystem = self.filesystem()?;
         let id = filesystem
             .next_reader
@@ -391,6 +400,7 @@ impl VnodeOps for ProcNode {
                 }
             },
             Node::Process(pid) => match name {
+                b"cmdline" => Node::ProcessCmdline(pid),
                 b"exe" => {
                     proc::find(pid)
                         .and_then(|process| process.executable())

@@ -17,7 +17,7 @@ use crate::{
     },
 };
 
-use super::{Error, Result};
+use super::{Error, ProcessExecutable, Result};
 
 const INTERPRETER_BASE: u64 = 0x4000_0000;
 const PIE_BASE: u64 = 0x2000_0000;
@@ -43,7 +43,7 @@ const AT_EXECFN: u64 = 31;
 
 pub(super) struct LoadedProgram {
     pub address_space: Arc<VmSpace>,
-    pub executable: FileRef,
+    pub executable: ProcessExecutable,
     pub entry: u64,
     pub stack: u64,
 }
@@ -171,9 +171,21 @@ pub(super) fn load<A: AsRef<[u8]>, E: AsRef<[u8]>>(
         &main,
         interpreter_base,
     )?;
+    // The successful stack build bounds the total size of the argument strings.
+    let mut command_line = Vec::new();
+    command_line
+        .try_reserve_exact(argument_bytes.iter().map(|arg| arg.len() + 1).sum())
+        .map_err(|_| Error::Memory(crate::mem::Error::OutOfMemory))?;
+    for argument in &argument_bytes {
+        command_line.extend_from_slice(argument);
+        command_line.push(0);
+    }
     Ok(LoadedProgram {
         address_space,
-        executable,
+        executable: ProcessExecutable {
+            file: executable,
+            command_line: command_line.into(),
+        },
         entry,
         stack,
     })

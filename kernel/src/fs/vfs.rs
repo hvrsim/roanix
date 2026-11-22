@@ -140,6 +140,15 @@ impl Namespace {
         self.state.read().root.clone()
     }
 
+    fn root_anchor(&self) -> PathAnchor {
+        let root = self.root();
+        PathAnchor {
+            vnode: root.root.clone(),
+            mount: root,
+            location: Some(location::root()),
+        }
+    }
+
     fn mounted_at(&self, vnode: &Vnode) -> Option<MountRef> {
         if !vnode.is_covered() {
             return None;
@@ -206,14 +215,15 @@ pub fn lookup_nofollow(path: &[u8]) -> Result<Vnode> {
     Ok(resolve(None, path, false)?.vnode)
 }
 
+/// Resolves a path inside a candidate filesystem before installing it as root.
+pub(super) fn lookup_in_filesystem(filesystem: &FileSystemRef, path: &[u8]) -> Result<Vnode> {
+    let namespace = Namespace::new(filesystem.clone())?;
+    Ok(resolve_in(&namespace, None, path, true, false)?.vnode)
+}
+
 /// Returns an anchor for the namespace root.
 pub(crate) fn root_anchor() -> Result<PathAnchor> {
-    let root = namespace()?.root();
-    Ok(PathAnchor {
-        vnode: root.root.clone(),
-        mount: root,
-        location: Some(location::root()),
-    })
+    Ok(namespace()?.root_anchor())
 }
 
 /// Resolves a path relative to a stable directory anchor.
@@ -928,14 +938,23 @@ fn resolve_tracked(
     follow_final: bool,
     track: bool,
 ) -> Result<PathAnchor> {
-    let namespace = namespace()?;
+    resolve_in(namespace()?, base, path, follow_final, track)
+}
+
+fn resolve_in(
+    namespace: &Namespace,
+    base: Option<&PathAnchor>,
+    path: &[u8],
+    follow_final: bool,
+    track: bool,
+) -> Result<PathAnchor> {
     let parsed = path::parse(path)?;
     let mut current = if parsed.absolute {
-        root_anchor()?
+        namespace.root_anchor()
     } else if let Some(base) = base {
         base.clone()
     } else {
-        root_anchor()?
+        namespace.root_anchor()
     };
     if track {
         current.location = Some(tracked_location(&current)?);
@@ -989,7 +1008,7 @@ fn resolve_tracked(
             let target = path::parse(&link)?;
             require_directory |= target.trailing_slash && final_component;
             if target.absolute {
-                current = root_anchor()?;
+                current = namespace.root_anchor();
             } else {
                 current.vnode = parent;
             }

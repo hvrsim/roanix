@@ -257,11 +257,17 @@ impl DescriptorTable {
     }
 }
 
+#[derive(Clone)]
+struct ProcessExecutable {
+    file: FileRef,
+    command_line: Arc<[u8]>,
+}
+
 /// Shared resources owned by one userspace process.
 pub(crate) struct Process {
     pid: usize,
     address_space: IrqSpinLock<Arc<VmSpace>>,
-    executable: Mutex<Option<FileRef>>,
+    executable: Mutex<Option<ProcessExecutable>>,
     files: Mutex<DescriptorTable>,
     cwd: Mutex<WorkingDirectory>,
     parent: Mutex<Weak<Process>>,
@@ -291,7 +297,7 @@ impl ProcessRegistry {
 }
 
 impl Process {
-    fn new_root(address_space: Arc<VmSpace>, executable: FileRef) -> Arc<Self> {
+    fn new_root(address_space: Arc<VmSpace>, executable: ProcessExecutable) -> Arc<Self> {
         let pid = INIT_PID;
         let cwd = WorkingDirectory {
             path: b"/".to_vec(),
@@ -334,10 +340,11 @@ impl Process {
 
     fn fork_from(parent: &Arc<Self>, address_space: Arc<VmSpace>) -> Result<Arc<Self>> {
         let pid = allocate_user_task_id()?;
+        let executable = parent.executable.lock().clone();
         let process = Arc::new(Self {
             pid,
             address_space: IrqSpinLock::new(address_space),
-            executable: Mutex::new(parent.executable()),
+            executable: Mutex::new(executable),
             files: Mutex::new(parent.files.lock().clone()),
             cwd: Mutex::new(parent.cwd.lock().clone()),
             parent: Mutex::new(Arc::downgrade(parent)),
@@ -427,7 +434,18 @@ impl Process {
 
     /// Returns the file used to load the current executable image.
     pub(crate) fn executable(&self) -> Option<FileRef> {
-        self.executable.lock().clone()
+        self.executable
+            .lock()
+            .as_ref()
+            .map(|image| image.file.clone())
+    }
+
+    /// Snapshots the NUL-terminated arguments supplied to the current image.
+    pub(crate) fn command_line(&self) -> Option<Arc<[u8]>> {
+        self.executable
+            .lock()
+            .as_ref()
+            .map(|image| image.command_line.clone())
     }
 
     fn replace_address_space(&self, space: Arc<VmSpace>) -> Arc<VmSpace> {

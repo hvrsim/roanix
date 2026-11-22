@@ -2,5 +2,5 @@
 Description=Roanix
 Requires=basic.target
 After=basic.target
-Wants=roanix-serial.service roanix-kmscon.service
+Wants=roanix-serial.service
 AllowIsolate=yes

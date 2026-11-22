@@ -143,10 +143,13 @@ fn runtime_tmpfs(mode: u16) -> Result<FileSystemRef> {
 /// Rejects arbitrary disk volumes before the initramfs is discarded.
 fn validate_system_root(filesystem: &FileSystemRef) -> Result<()> {
     let root = filesystem.root();
-    for directory in [b"dev".as_slice(), b"etc", b"run", b"sbin", b"tmp", b"usr"] {
+    for directory in [b"dev".as_slice(), b"etc", b"run", b"tmp", b"usr"] {
         if root.lookup(directory)?.kind() != VnodeKind::Directory {
             return Err(Error::NotDirectory);
         }
+    }
+    if vfs::lookup_in_filesystem(filesystem, b"/sbin")?.kind() != VnodeKind::Directory {
+        return Err(Error::NotDirectory);
     }
     let etc = root.lookup(b"etc")?;
     if etc.lookup(b"roanix-root")?.kind() != VnodeKind::Regular {

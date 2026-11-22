@@ -1,7 +1,7 @@
 #! /bin/sh
 
 version=10.0.4
-revision=6
+revision=7
 tarball_url="https://github.com/kmscon/kmscon/archive/refs/tags/v${version}.tar.gz"
 tarball_blake2b="6531d9d12895588f2f6f8ead8bf915cf262d7fedd8eeca9b90e6d66b92828ca5c57e6bc2f0dfaf8418a23a2925c9418cdbaf3564f23623ceb27bc112ba45d0d9"
 imagedeps="build-essential zlib1g-dev ncurses-bin"
@@ -24,5 +24,10 @@ build() {
 
 package() {
     DESTDIR="${dest_dir}" ninja install
+    unit_dir="${dest_dir}${prefix}/lib/systemd/system"
+    install -Dm644 "${recipe_dir}/roanix-console.conf" \
+        "${unit_dir}/kmscon.service.d/roanix-console.conf"
+    mkdir -p "${unit_dir}/roanix.target.wants"
+    ln -s ../kmscon.service "${unit_dir}/roanix.target.wants/kmscon.service"
     post_package_strip
 }
