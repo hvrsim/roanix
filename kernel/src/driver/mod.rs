@@ -95,14 +95,9 @@ pub fn init() {
 /// The archive is scanned directly, so this path does not depend on the VFS or
 /// scheduler. Every listed module is required; a missing or broken image is a
 /// boot failure.
-pub fn load_boot_modules() -> Result<usize> {
-    let Some(files) = crate::sys::initramfs::regular_files() else {
-        log::error!("boot: no initramfs archive; cannot load boot modules");
-        return Err(Error::NotFound);
-    };
-
+pub fn load_boot_modules(initramfs: &[u8]) -> Result<usize> {
     let mut images: [Option<&[u8]>; BOOT_MODULES.len()] = [None; BOOT_MODULES.len()];
-    for file in files {
+    for file in crate::sys::initramfs::regular_files(initramfs) {
         let (path, bytes) = match file {
             Ok(file) => file,
             Err(error) => {

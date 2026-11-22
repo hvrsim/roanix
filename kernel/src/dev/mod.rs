@@ -12,14 +12,11 @@ pub mod pty;
 pub mod special;
 pub mod tty;
 
-/// Initializes kernel-owned device services.
+/// Initializes kernel-owned device services and publishes nodes on devfs.
 pub fn init() {
     block::init();
     console::init();
-}
 
-/// Publishes software device nodes after devfs has been mounted.
-pub fn publish() {
     node::create_directory(None, node::root().expect("dev: devfs root"), "input", 0o755)
         .expect("dev: failed to publish input directory");
     drm::publish().expect("dev: failed to publish boot DRM device");

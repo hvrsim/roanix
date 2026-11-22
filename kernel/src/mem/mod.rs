@@ -176,8 +176,6 @@ fn init_state() {
         return;
     }
     let physical = phys::stats().expect("mem: physical memory manager is not initialized");
-    let (low_watermark, high_watermark) =
-        reserve::watermarks(physical.total_pages, smp::cpu_count());
     let compressed_limit = (physical.total_pages as u64)
         .saturating_mul(PAGE_SIZE)
         .saturating_div(4);
@@ -200,16 +198,9 @@ fn init_state() {
         .expect("mem: failed to reserve kernel page-table entries");
     swap::init(compressed_limit, physical.total_pages / 4);
     register_cpu();
-
-    info!(
-        "ready: reclaim watermarks low={} high={}, {} MiB of compressed swap",
-        low_watermark,
-        high_watermark,
-        compressed_limit / (1024 * 1024),
-    );
 }
 
-/// Starts the page daemon after the scheduler is running.
+/// Starts the page daemon after CPU discovery and scheduler startup.
 pub(crate) fn start_page_daemon() {
     let state = state();
     if state
@@ -217,7 +208,16 @@ pub(crate) fn start_page_daemon() {
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
     {
-        debug!("starting the page daemon");
+        let physical = phys::stats().expect("mem: physical memory manager is not initialized");
+        let (low_watermark, high_watermark) =
+            reserve::watermarks(physical.total_pages, smp::cpu_count());
+        let compressed_limit = swap::stats().maximum_compressed_bytes;
+        info!(
+            "starting page daemon: reclaim watermarks low={} high={}, {} MiB of compressed swap",
+            low_watermark,
+            high_watermark,
+            compressed_limit / (1024 * 1024),
+        );
         sched::run(page_daemon);
     }
 }

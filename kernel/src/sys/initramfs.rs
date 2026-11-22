@@ -16,7 +16,7 @@ use alloc::{
 };
 use core::{fmt, str};
 
-use log::{debug, error, info};
+use log::info;
 
 use crate::fs::{
     self,
@@ -252,23 +252,19 @@ impl<'a> Iterator for RegularFileIter<'a> {
 }
 
 /// Returns the initramfs archive decompressed by Limine.
-pub fn archive() -> Option<&'static [u8]> {
+pub(crate) fn archive() -> Option<&'static [u8]> {
     crate::sys::firmware::boot_module(b"initramfs")
 }
 
 /// Returns an iterator over regular files in the Limine initramfs.
-pub(crate) fn regular_files() -> Option<RegularFileIter<'static>> {
-    archive().map(RegularFileIter::new)
+pub(crate) fn regular_files(bytes: &[u8]) -> RegularFileIter<'_> {
+    RegularFileIter::new(bytes)
 }
 
 /// Imports the Limine initramfs into the mounted root filesystem.
 /// Import runs during boot, before userspace starts. An error may leave a
 /// partially populated filesystem and is treated as a boot failure.
-pub(crate) fn populate() -> Result<usize> {
-    let Some(bytes) = archive() else {
-        return Ok(0);
-    };
-
+pub(crate) fn populate(bytes: &[u8]) -> Result<usize> {
     let root = vfs::root_anchor().map_err(Error::from)?;
 
     let mut archive = TarArchive::new(bytes);
@@ -356,16 +352,6 @@ fn cached_parent<'a>(
     match cache.get(parent) {
         Some(anchor) => Ok((anchor.clone(), name)),
         None => Err(Error::InvalidPath),
-    }
-}
-
-/// Reports whether Limine supplied an initramfs module.
-pub(crate) fn init() {
-    match archive() {
-        Some(archive) => debug!("initramfs module is {} KiB", archive.len() / 1024),
-        // Without an initramfs there is no /sbin/init to hand control to, so
-        // this is a boot failure that has simply not happened yet.
-        None => error!("the bootloader supplied no initramfs module"),
     }
 }
 
