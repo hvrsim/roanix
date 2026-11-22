@@ -69,7 +69,7 @@ impl Semaphore {
             self.changed.wait(ticket);
         }
     }
-    /// Publishes additional permits; overflow is a programming error.
+    /// Publishes additional permits. Overflow is a programming error.
     pub fn release(&self, permits: usize) {
         context::assert_sleepable("semaphore: release");
         if permits == 0 {
@@ -94,7 +94,7 @@ impl Condition {
         Self(Event::new())
     }
     /// Releases the predicate mutex, waits, and reacquires it before returning.
-    /// Registration precedes unlock; spurious returns are valid.
+    /// Registration precedes unlock. Callers must allow spurious returns.
     pub fn wait<'a, T: ?Sized>(&self, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
         context::assert_sleepable("condition: wait");
         self.0.listen().wait_releasing(guard)

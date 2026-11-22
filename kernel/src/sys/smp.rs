@@ -4,19 +4,14 @@
 //! This module owns CPU discovery, per-core bootstrap state, and the kernel's
 //! small IPI work queue.
 //!
-//! The IPI path is intentionally tiny:
+//! Each CPU retains its own interrupt, clock, and scheduler state for the
+//! lifetime of the kernel. Discovery publishes CPU records before startup.
+//! An application CPU becomes a scheduling target after it marks itself online.
 //!
-//! - callers submit a small `fn()` callback through [`send_ipi`]
-//! - the callback pointer is queued in the target CPU's lock-protected mailbox
-//! - the target CPU is nudged with an architecture IPI or local software
-//!   reschedule interrupt
-//! - [`drain_ipi_queue`] runs the callback on the destination CPU before that
-//!   CPU returns from the interrupt/trap path
-//!
-//! This keeps cross-core coordination allocation-free, works in early kernel
-//! contexts, and lets subsystems express intent directly instead of smuggling
-//! state through ad-hoc interrupt side effects.
-//!
+//! [`send_ipi`] maps a callback to a permanent registry slot and posts that bit
+//! in each target CPU's pending mask. Repeated requests for a pending bit
+//! coalesce. [`drain_ipi_queue`] claims a batch and invokes its callbacks from
+//! trap return, where they may neither allocate nor sleep.
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{
@@ -192,6 +187,7 @@ pub struct InterruptContextGuard {
     _nosend: PhantomData<*mut ()>,
 }
 
+/// Permanent CPU identity, local state, and its online publication flag.
 struct CpuRecord {
     logical_id: usize,
     platform_id: u64,
@@ -199,6 +195,7 @@ struct CpuRecord {
     online: AtomicBool,
 }
 
+/// CPU records in stable logical-ID order.
 struct SmpState {
     cpus: Box<[CpuRecord]>,
 }
@@ -457,25 +454,6 @@ impl<T: ?Sized> IrqSpinLock<T> {
         None
     }
 
-    /// Returns whether the spinlock is currently held.
-    ///
-    /// This is only a momentary observation and provides no synchronization.
-    #[inline]
-    pub fn is_locked(&self) -> bool {
-        self.locked.load(Ordering::Relaxed)
-    }
-
-    /// Forcibly releases the spinlock without restoring the
-    /// interrupted CPU's prior interrupt state.
-    ///
-    /// # Safety
-    ///
-    /// This is only sound in fatal recovery paths where the lock owner will
-    /// never resume normal execution, such as global panic shutdown.
-    pub unsafe fn force_unlock(&self) {
-        self.release();
-    }
-
     #[inline]
     fn try_acquire(&self) -> bool {
         self.locked
@@ -490,6 +468,7 @@ impl<T: ?Sized> IrqSpinLock<T> {
         }
     }
 
+    /// Waits for an IRQ spinlock with capped exponential backoff.
     #[cold]
     #[inline(never)]
     fn acquire_slow(&self) {
@@ -610,8 +589,8 @@ pub fn discover() {
 
 /// Starts every application processor found by [`discover`].
 ///
-/// Application processors that fail to report in are abandoned rather than
-/// treated as fatal: the kernel keeps running on the CPUs that did come up.
+/// The boot thread waits up to the startup deadline. A late application
+/// processor can still finish initialization and mark itself online.
 pub(crate) fn start_secondary_cpus() {
     let response = match SMP_REQUEST.get_response() {
         Some(response) => response,
@@ -646,7 +625,7 @@ pub(crate) fn start_secondary_cpus() {
             );
             for cpu_id in 0..state.cpu_count() {
                 if !is_online(cpu_id) {
-                    warn!("cpu{cpu_id} did not report in and stays offline");
+                    warn!("cpu{cpu_id} has not reported in");
                 }
             }
             return;
@@ -760,7 +739,7 @@ pub struct PreemptGuard {
 }
 
 /// Prevents preemption and migration until the returned guard is dropped.
-/// Interrupts remain deliverable; blocking is forbidden while held.
+/// Interrupts remain enabled if previously enabled. The caller may not block.
 pub fn disable_preemption() -> PreemptGuard {
     let restore_irqs = arch::irqstate();
     arch::irqset(false);
@@ -809,10 +788,12 @@ pub fn assert_blockable(context: &str) {
     assert_context(context, false);
 }
 
+/// Checks the context needed by operations that can park the current thread.
 pub(crate) fn assert_sleepable(context: &str) {
     assert_context(context, true);
 }
 
+/// Samples local execution restrictions without migrating between reads.
 fn assert_context(context: &str, sleepable: bool) {
     // A preemptible caller may migrate after obtaining its CPU record. Keep
     // sampling local so another thread's restrictions cannot trigger a panic.
@@ -907,6 +888,7 @@ pub(crate) fn drain_ipi_queue() {
     }
 }
 
+/// Sets the callback bit for an online target CPU.
 fn queue_ipi_job(cpu_id: usize, slot: usize) -> bool {
     let Some(target) = smp_state().by_logical_id(cpu_id) else {
         return false;
@@ -915,12 +897,10 @@ fn queue_ipi_job(cpu_id: usize, slot: usize) -> bool {
         return false;
     }
 
-    core_local(cpu_id)
-        .unwrap_or_else(|| panic!("smp: missing core-local record for cpu{cpu_id}"))
-        .ipi
-        .post(slot)
+    target.core_local().ipi.post(slot)
 }
 
+/// Delivers a local reschedule or sends the target CPU an IPI.
 fn kick_cpu(cpu_id: usize, this_cpu: Option<usize>) {
     if this_cpu == Some(cpu_id) {
         if arch::irqstate() && !in_interrupt_context() {
@@ -932,6 +912,7 @@ fn kick_cpu(cpu_id: usize, this_cpu: Option<usize>) {
     arch::send_ipi(cpu_id);
 }
 
+/// Assigns logical IDs, reserving zero for the bootstrap CPU.
 fn discover_cpus(response: &limine::response::MpResponse) -> Box<[CpuRecord]> {
     let bsp_platform_id = bsp_platform_id(response);
     let mut cpus = Vec::with_capacity(response.cpus().len().max(1));
@@ -952,6 +933,10 @@ fn discover_cpus(response: &limine::response::MpResponse) -> Box<[CpuRecord]> {
     cpus.into_boxed_slice()
 }
 
+/// Enters a secondary CPU through Limine and hands it to the scheduler.
+///
+/// # Safety
+/// Limine must supply this CPU's live record after discovery has published its state.
 unsafe extern "C" fn ap_entry(cpu: &mp::Cpu) -> ! {
     arch::irqset(false);
 

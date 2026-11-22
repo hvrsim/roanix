@@ -23,7 +23,7 @@ pub struct RwLock<T> {
 
 // SAFETY: moving the lock transfers its owned value.
 unsafe impl<T: Send> Send for RwLock<T> {}
-// SAFETY: readers share only `&T`; the writer gate and reader count exclude
+// SAFETY: readers share only `&T`. The writer gate and reader count exclude
 // every other guard before exposing `&mut T`.
 unsafe impl<T: Send + Sync> Sync for RwLock<T> {}
 
@@ -102,14 +102,17 @@ impl<T> RwLock<T> {
     /// Blocks new readers, then waits for existing readers to finish.
     pub fn write(&self) -> WriteGuard<'_, T> {
         let writer = self.writer.lock();
-        self.drained.reset();
         self.state.fetch_or(WRITER, Ordering::AcqRel);
-        while self.state.load(Ordering::Acquire) != WRITER {
+        loop {
+            let drained = self.drained.listen();
+            if self.state.load(Ordering::Acquire) == WRITER {
+                break;
+            }
+
             if arch::irqstate() {
-                // Only this writer resets the event, before publishing WRITER.
-                // The last reader's persistent signal cannot be lost between
-                // the count check and queue registration.
-                self.drained.wait();
+                // A delayed notification from an earlier writer's readers
+                // can cause one retry. The reader count controls admission.
+                drained.wait();
             } else {
                 core::hint::spin_loop();
             }
@@ -132,7 +135,7 @@ impl<T> Deref for ReadGuard<'_, T> {
 impl<T> Drop for ReadGuard<'_, T> {
     fn drop(&mut self) {
         if self.lock.state.fetch_sub(1, Ordering::Release) == WRITER + 1 {
-            self.lock.drained.signal();
+            self.lock.drained.wake_all();
         }
     }
 }

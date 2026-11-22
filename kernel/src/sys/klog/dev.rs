@@ -18,7 +18,6 @@
 use crate::sys::event::EventSource;
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
     dev::node,
@@ -28,7 +27,7 @@ use crate::{
     sys::sync::Mutex,
 };
 
-use super::{Level, ReadError, packet};
+use super::{Level, packet};
 
 /// Builds a Linux-compatible ioctl request code.
 const fn ioc(direction: u64, number: u64, size: u64) -> u64 {
@@ -74,13 +73,25 @@ enum Encoding {
 /// Every open gets its own cursor so two concurrent readers, such as a running
 /// `dmesg --follow` and a one-shot dump, never steal records from each other.
 struct Reader {
-    sequence: AtomicU64,
-    /// Rendered text left over from a read whose buffer filled mid-line.
-    ///
-    /// Text readers are ordinary programs with ordinary buffer sizes, so a line
-    /// has to be able to span two reads. Packet readers never need this: a
-    /// packet is delivered whole or not at all.
-    partial: Mutex<PartialLine>,
+    state: Mutex<ReaderState>,
+}
+
+/// Serializes reads and seeks on one open file description.
+struct ReaderState {
+    sequence: u64,
+    partial: PartialLine,
+}
+
+impl Reader {
+    /// Changes the read position and discards any partially delivered line.
+    fn seek(&self, sequence: u64) {
+        let mut state = self.state.lock();
+        state.sequence = sequence;
+        state.partial.offset = 0;
+        state.partial.length = 0;
+        drop(state);
+        super::arrival_event().wake_all();
+    }
 }
 
 /// A rendered line being delivered across more than one read.
@@ -126,105 +137,75 @@ impl LogDevice {
         Ok(unsafe { &*(file_context as *const Reader) })
     }
 
-    /// Copies whole packets into `sink`.
-    ///
-    /// A caller whose buffer cannot hold the largest possible packet is
-    /// rejected rather than served a fragment, because a partial packet would
-    /// desynchronize the reader's framing for good.
-    fn read_packets(
-        &self,
-        reader: &Reader,
-        sink: &mut IoSink<'_>,
-        nonblocking: bool,
-    ) -> Result<usize> {
+    /// Copies published packets, advancing the cursor only after each copy.
+    fn read_packets(state: &mut ReaderState, sink: &mut IoSink<'_>) -> Result<usize> {
         let total = sink.len();
         if total < packet::MAX_PACKET_SIZE {
             return Err(Error::InvalidArgument);
         }
 
         let mut buffer = packet::PacketBuffer::new();
-        let mut cursor = reader.sequence.load(Ordering::Acquire);
+        let mut cursor = state.sequence;
         let mut written = 0;
-
-        while total - written >= packet::MAX_PACKET_SIZE {
-            match super::next_packet(&mut cursor, &mut buffer, nonblocking || written != 0) {
-                Ok(()) => {}
-                Err(ReadError::WouldBlock) if written != 0 => break,
-                Err(ReadError::WouldBlock) => return Err(Error::WouldBlock),
-                Err(ReadError::Interrupted) if written != 0 => break,
-                Err(ReadError::Interrupted) => return Err(Error::Interrupted),
-                Err(ReadError::BufferTooSmall) => return Err(Error::InvalidArgument),
-            }
-
+        while total - written >= packet::MAX_PACKET_SIZE
+            && super::next_packet(&mut cursor, &mut buffer)
+        {
             let bytes = buffer.bytes();
-            sink.store(written, bytes)
-                .map_err(|_| Error::InvalidArgument)?;
+            if sink.store(written, bytes).is_err() {
+                return if written == 0 {
+                    Err(Error::InvalidArgument)
+                } else {
+                    Ok(written)
+                };
+            }
             written += bytes.len();
-            // Publishing after the copy keeps a faulting read from consuming
-            // records the caller never received.
-            reader.sequence.store(cursor, Ordering::Release);
+            state.sequence = cursor;
         }
-
         Ok(written)
     }
 
-    /// Copies rendered text lines into `sink`, resuming any partial line.
-    fn read_text(
-        &self,
-        reader: &Reader,
-        sink: &mut IoSink<'_>,
-        nonblocking: bool,
-    ) -> Result<usize> {
-        let total = sink.len();
-        let mut partial = reader.partial.lock();
+    /// Copies rendered text, keeping the remainder of any partially read line.
+    fn read_text(state: &mut ReaderState, sink: &mut IoSink<'_>) -> Result<usize> {
         let mut buffer = packet::PacketBuffer::new();
-        let mut cursor = reader.sequence.load(Ordering::Acquire);
         let mut written = 0;
-
-        while written < total {
-            if partial.offset < partial.length {
-                let available = partial.length - partial.offset;
-                let count = available.min(total - written);
-                let start = written;
-                let offset = partial.offset;
-                sink.store(start, &partial.bytes[offset..offset + count])
-                    .map_err(|_| Error::InvalidArgument)?;
-                partial.offset += count;
-                written += count;
-                continue;
+        while written < sink.len() {
+            if state.partial.remaining().is_empty() {
+                if !super::next_packet(&mut state.sequence, &mut buffer) {
+                    break;
+                }
+                state.partial.length = super::render_text(&buffer, &mut state.partial.bytes);
+                state.partial.offset = 0;
             }
 
-            match super::next_packet(&mut cursor, &mut buffer, nonblocking || written != 0) {
-                Ok(()) => {}
-                Err(ReadError::WouldBlock) if written != 0 => break,
-                Err(ReadError::WouldBlock) => return Err(Error::WouldBlock),
-                Err(ReadError::Interrupted) if written != 0 => break,
-                Err(ReadError::Interrupted) => return Err(Error::Interrupted),
-                Err(ReadError::BufferTooSmall) => return Err(Error::InvalidArgument),
+            let remaining = state.partial.remaining();
+            let count = remaining.len().min(sink.len() - written);
+            if sink.store(written, &remaining[..count]).is_err() {
+                return if written == 0 {
+                    Err(Error::InvalidArgument)
+                } else {
+                    Ok(written)
+                };
             }
-
-            partial.length = super::render_text(&buffer, &mut partial.bytes);
-            partial.offset = 0;
-            reader.sequence.store(cursor, Ordering::Release);
+            state.partial.offset += count;
+            written += count;
         }
-
         Ok(written)
     }
 
     /// Returns whether this reader has anything left to deliver.
-    fn readable(&self, reader: &Reader) -> bool {
-        if self.encoding == Encoding::Text && !reader.partial.lock().remaining().is_empty() {
-            return true;
-        }
-        super::has_packets(reader.sequence.load(Ordering::Acquire))
+    fn readable(reader: &Reader) -> bool {
+        let state = reader.state.lock();
+        !state.partial.remaining().is_empty() || super::has_packets(state.sequence)
     }
 }
 
 impl DeviceNodeOps for LogDevice {
     fn open(&self, _flags: u32) -> Result<usize> {
         let reader = Box::new(Reader {
-            sequence: AtomicU64::new(super::first_sequence()),
-            partial: Mutex::new(PartialLine::new()),
+            state: Mutex::new(ReaderState {
+                sequence: super::first_sequence(),
+                partial: PartialLine::new(),
+            }),
         });
         Ok(Box::into_raw(reader) as usize)
     }
@@ -252,9 +233,23 @@ impl DeviceNodeOps for LogDevice {
         }
 
         let nonblocking = flags & OpenFlags::NONBLOCK.bits() != 0;
-        match self.encoding {
-            Encoding::Packets => self.read_packets(reader, sink, nonblocking),
-            Encoding::Text => self.read_text(reader, sink, nonblocking),
+        loop {
+            let arrival = super::arrival_event().listen();
+            let written = {
+                let mut state = reader.state.lock();
+                match self.encoding {
+                    Encoding::Packets => Self::read_packets(&mut state, sink),
+                    Encoding::Text => Self::read_text(&mut state, sink),
+                }?
+            };
+
+            if written != 0 {
+                return Ok(written);
+            }
+            if nonblocking {
+                return Err(Error::WouldBlock);
+            }
+            super::wait_for_arrival(arrival)?;
         }
     }
 
@@ -310,7 +305,7 @@ impl DeviceNodeOps for LogDevice {
         // SAFETY: the VFS only supplies a context this device handed out.
         let reader = unsafe { self.reader(file_context) }?;
         let mut ready = events & (PollEvents::OUT | PollEvents::WRNORM);
-        if self.readable(reader) {
+        if events.intersects(PollEvents::IN | PollEvents::RDNORM) && Self::readable(reader) {
             ready |= events & (PollEvents::IN | PollEvents::RDNORM);
         }
         Ok(ready)
@@ -352,9 +347,7 @@ impl DeviceNodeOps for LogDevice {
             }
             KLOG_CLEAR => {
                 super::clear();
-                reader
-                    .sequence
-                    .store(super::first_sequence(), Ordering::Release);
+                reader.seek(super::first_sequence());
                 Ok(0)
             }
             KLOG_GET_STATS => {
@@ -374,15 +367,11 @@ impl DeviceNodeOps for LogDevice {
                 Ok(0)
             }
             KLOG_SEEK_FIRST => {
-                reader
-                    .sequence
-                    .store(super::first_sequence(), Ordering::Release);
+                reader.seek(super::first_sequence());
                 Ok(0)
             }
             KLOG_SEEK_LAST => {
-                reader
-                    .sequence
-                    .store(super::next_sequence(), Ordering::Release);
+                reader.seek(super::next_sequence());
                 Ok(0)
             }
             _ => Err(Error::InvalidArgument),
@@ -397,16 +386,13 @@ const USER_WRITE_CHUNK_SIZE: usize = 4096;
 pub(crate) fn register() -> Result<()> {
     let root = node::root().map_err(Error::from)?;
 
-    for (name, encoding, mode) in [
-        (&b"klog"[..], Encoding::Packets, 0o600),
-        (&b"kmsg"[..], Encoding::Text, 0o600),
-    ] {
+    for (name, encoding) in [("klog", Encoding::Packets), ("kmsg", Encoding::Text)] {
         node::create_native_node(
             None,
             root,
-            core::str::from_utf8(name).map_err(|_| Error::InvalidArgument)?,
+            name,
             node::kind::CHARACTER,
-            mode,
+            0o600,
             Arc::new(LogDevice { encoding }),
         )
         .map_err(Error::from)?;

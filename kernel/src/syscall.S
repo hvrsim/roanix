@@ -108,6 +108,14 @@ syscall_table:
     .quad syscall_process_getmain_tid
     .quad syscall_file_writev
     .quad syscall_file_mknodat
+    .quad syscall_clock_set
+    .quad syscall_clock_getres
+    .quad syscall_system_getcpu
+    .quad syscall_system_sethostname
+    .quad syscall_file_utimensat
+    .quad syscall_clock_nanosleep
+    .quad syscall_sched_getaffinity
+    .quad syscall_sched_setaffinity
 .size syscall_table, . - syscall_table
 
 .globl syscall_table_count

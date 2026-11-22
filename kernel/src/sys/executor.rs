@@ -8,11 +8,10 @@ use alloc::{boxed::Box, collections::VecDeque, sync::Arc};
 
 use super::{context, event::Event, service::Service, sync::Mutex};
 
-mod pool;
-pub use pool::{PooledExecutor, WorkerPool};
-
+/// One submitted operation with exclusive access to the worker state.
 type Operation<T> = Box<dyn FnOnce(&mut T) + Send>;
 
+/// Queue and admission state shared by submitters and the worker.
 struct Pending<T> {
     operations: VecDeque<Operation<T>>,
     closed: bool,
@@ -27,7 +26,7 @@ pub enum SubmitError {
     Full,
 }
 
-/// One worker exclusively owns `T`; callers submit operations on that state.
+/// One worker exclusively owns `T` and runs operations submitted by callers.
 /// Call `shutdown` to drain work and destroy `T` before releasing its resources.
 pub struct SerialExecutor<T: Send + 'static> {
     pending: Arc<Mutex<Pending<T>>>,
@@ -41,7 +40,7 @@ impl<T: Send + 'static> SerialExecutor<T> {
         context::assert_sleepable("executor: create");
         assert!(capacity > 0, "executor: zero capacity");
         let pending = Arc::new(Mutex::new(Pending {
-            operations: VecDeque::<Operation<T>>::new(),
+            operations: VecDeque::new(),
             closed: false,
         }));
         let worker = pending.clone();
@@ -62,7 +61,7 @@ impl<T: Send + 'static> SerialExecutor<T> {
         }
     }
 
-    /// Appends work in thread context. This may allocate; hard IRQs use Service.
+    /// Appends work in thread context and may allocate. Hard IRQs use Service.
     pub fn submit(
         &self,
         operation: impl FnOnce(&mut T) + Send + 'static,
@@ -89,7 +88,7 @@ impl<T: Send + 'static> SerialExecutor<T> {
     }
 
     /// Waits for all operations preceding a barrier. Later submissions may run.
-    /// Returns Full if a barrier cannot currently be admitted; callers may retry.
+    /// Returns `Full` when the queue cannot admit the barrier. Callers may retry.
     pub fn flush(&self) -> Result<(), SubmitError> {
         context::assert_sleepable("executor: flush");
         self.service.assert_not_current();

@@ -36,6 +36,7 @@ def common_args(parser):
     parser.add_argument("--packages", choices=("auto", "source"), default="auto",
                         help="package download policy (source skips binary downloads)")
     parser.add_argument("-v", "--verbose", action="store_true", help="show subprocess commands")
+    parser.add_argument("--silent", action="store_true", help="save package build output to logs only")
 
 
 def vm_args(parser):

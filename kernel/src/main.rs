@@ -52,12 +52,16 @@ fn early_init() -> ! {
     info!(target: "boot", "welcome to roanix!");
     sys::cmdline::init();
     sys::initramfs::init();
+    let boot_time_ns = sys::firmware::boot_time_ns();
 
     mem::init();
     driver::init();
     dev::init();
     driver::load_boot_modules().expect("boot: failed to load required boot modules");
     arch::init_platform();
+    if let Some(boot_time_ns) = boot_time_ns {
+        sys::clock::init_realtime(boot_time_ns);
+    }
     #[cfg(target_arch = "riscv64")]
     if let Some(source) = sys::firmware::dtb_source() {
         info!(target: "boot", "device tree source: {source}");

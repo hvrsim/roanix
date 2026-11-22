@@ -15,7 +15,6 @@ use core::{
 use crate::{
     mem::{self, IoSink, IoSource, ObjectKind, PAGE_SIZE, PageAccount, VmObject},
     sys::{
-        clock,
         smp::IrqSpinLock,
         sync::{Mutex, Once, RwLock},
     },
@@ -25,8 +24,8 @@ use super::{
     error::{Error, Result},
     path,
     vnode::{
-        CreateKind, DirEntry, FileSystem, FilesystemId, NodeId, SetAttr, StatFs, Vnode, VnodeAttr,
-        VnodeKey, VnodeKind, VnodeOps, VnodeWeak,
+        CreateKind, DirEntry, FileSystem, FileTimes, FilesystemId, NodeId, SetAttr, StatFs, Vnode,
+        VnodeAttr, VnodeKey, VnodeKind, VnodeOps, VnodeWeak,
     },
 };
 
@@ -71,9 +70,7 @@ struct TmpfsNode {
     mode: AtomicU16,
     links: AtomicU64,
     size: AtomicU64,
-    accessed_ns: AtomicU64,
-    modified_ns: AtomicU64,
-    changed_ns: AtomicU64,
+    times: FileTimes,
     data: TmpfsData,
 }
 
@@ -185,7 +182,6 @@ impl Tmpfs {
         parent: VnodeWeak,
     ) -> Result<Vnode> {
         let id = NodeId::new(self.next_node.fetch_add(1, Ordering::Relaxed));
-        let now_ns = clock::monotonic_ns();
         let (vnode_kind, size, links, data) = match kind {
             CreateKind::Fifo => (
                 VnodeKind::Fifo,
@@ -238,9 +234,7 @@ impl Tmpfs {
             mode: AtomicU16::new(mode),
             links: AtomicU64::new(links),
             size: AtomicU64::new(size),
-            accessed_ns: AtomicU64::new(now_ns),
-            modified_ns: AtomicU64::new(now_ns),
-            changed_ns: AtomicU64::new(now_ns),
+            times: FileTimes::new(),
             data,
         };
         let vnode = Vnode::new(
@@ -311,19 +305,15 @@ impl TmpfsNode {
     }
 
     fn touch_accessed(&self) {
-        self.accessed_ns
-            .store(clock::monotonic_ns(), Ordering::Release);
+        self.times.touch_accessed();
     }
 
     fn touch_modified(&self) {
-        let now_ns = clock::monotonic_ns();
-        self.modified_ns.store(now_ns, Ordering::Release);
-        self.changed_ns.store(now_ns, Ordering::Release);
+        self.times.touch_modified();
     }
 
     fn touch_changed(&self) {
-        self.changed_ns
-            .store(clock::monotonic_ns(), Ordering::Release);
+        self.times.touch_changed();
     }
 
     fn write_locked(
@@ -515,15 +505,16 @@ impl VnodeOps for TmpfsNode {
     }
 
     fn getattr(&self, vnode: &Vnode) -> Result<VnodeAttr> {
+        let times = self.times.snapshot();
         Ok(VnodeAttr {
             key: vnode.key(),
             kind: self.kind,
             size: self.size.load(Ordering::Acquire),
             links: self.links.load(Ordering::Acquire),
             mode: self.mode.load(Ordering::Acquire),
-            accessed_ns: self.accessed_ns.load(Ordering::Acquire),
-            modified_ns: self.modified_ns.load(Ordering::Acquire),
-            changed_ns: self.changed_ns.load(Ordering::Acquire),
+            accessed_ns: times.accessed_ns,
+            modified_ns: times.modified_ns,
+            changed_ns: times.changed_ns,
         })
     }
 
@@ -533,8 +524,8 @@ impl VnodeOps for TmpfsNode {
         }
         if let Some(mode) = attr.mode {
             self.mode.store(mode, Ordering::Release);
-            self.touch_changed();
         }
+        self.times.update(attr);
         Ok(())
     }
 

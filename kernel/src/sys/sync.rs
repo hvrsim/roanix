@@ -1,9 +1,10 @@
 //!
 //! # Synchronization primitives
 //!
-//! Allocation-free one-time initialization and sleeping mutexes built on the
-//! kernel scheduler.
-//!
+//! One-time initialization publishes a value with release/acquire ordering.
+//! Sleeping mutexes retain their owners' lifetime tokens and hand ownership
+//! directly to a parked waiter. Queue updates happen under IRQ locks and
+//! scheduler wakeups run after those locks are released.
 
 use alloc::sync::Arc;
 use core::{
@@ -57,6 +58,7 @@ pub struct Once<T> {
     value: UnsafeCell<MaybeUninit<T>>,
 }
 
+/// Poisons a one-time value when its initializer exits before publication.
 struct OnceInitGuard<'a> {
     state: &'a AtomicU8,
     complete: bool,
@@ -99,6 +101,7 @@ impl<T> Once<T> {
         self.call_once_slow(initializer)
     }
 
+    /// Runs the initializer once or waits for another CPU to publish its result.
     #[cold]
     #[inline(never)]
     fn call_once_slow(&self, initializer: impl FnOnce() -> T) -> &T {
@@ -206,7 +209,7 @@ impl Drop for OnceInitGuard<'_> {
 pub struct Mutex<T: ?Sized> {
     state: AtomicU8,
     class: Option<&'static super::lockdep::LockClass>,
-    /// Retained identity of the owner; its pointer is revoked before reaping.
+    /// Retained identity of the owner. The reaper revokes its pointer.
     owner: smp::IrqSpinLock<Option<Arc<ThreadLifetime>>>,
     value: UnsafeCell<T>,
 }
@@ -218,10 +221,12 @@ pub struct MutexGuard<'a, T: ?Sized> {
     _nosend: PhantomData<*mut ()>,
 }
 
+/// Backoff state for bounded optimistic spinning.
 struct SpinWait {
     step: u32,
 }
 
+/// Pinned waiter record with its scheduler sequence and priority loan.
 struct MutexWaiter {
     thread: *mut Thread,
     park_seq: u64,
@@ -236,6 +241,7 @@ struct MutexWaiter {
     granted: AtomicBool,
 }
 
+/// A waiter selected for handoff after the queue lock is released.
 #[derive(Copy, Clone)]
 struct WakeTarget {
     thread: *mut Thread,
@@ -362,6 +368,7 @@ impl<T: ?Sized> Mutex<T> {
         &self.state as *const AtomicU8 as usize
     }
 
+    /// Queues a contended acquirer and waits for an explicit ownership handoff.
     #[cold]
     #[inline(never)]
     fn lock_slow(&self) -> MutexGuard<'_, T> {
@@ -406,19 +413,16 @@ impl<T: ?Sized> Mutex<T> {
                 "sync: mutex wait with IRQs masked"
             );
             // SAFETY: the current thread is live throughout this operation.
-            let seq = unsafe { (&*current).prepare_park() };
-            let waiter = core::pin::pin!(MutexWaiter::new(
-                current,
-                seq,
-                sched::thread_priority(current)
-            ));
+            let thread = unsafe { &*current };
+            let seq = thread.prepare_park();
+            let waiter = core::pin::pin!(MutexWaiter::new(current, seq, thread.priority()));
             let node = core::pin::pin!(Node::new(
                 self.key(),
                 (waiter.as_ref().get_ref() as *const MutexWaiter).cast(),
                 0
             ));
-            // SAFETY: both pinned records remain live until removal or grant;
-            // the mutex is borrowed for this entire operation.
+            // SAFETY: both pinned records remain live until removal or grant.
+            // The mutex is borrowed for this entire operation.
             unsafe {
                 queue.push(node.as_ref().get_ref());
             }
@@ -448,6 +452,7 @@ impl<T: ?Sized> Mutex<T> {
         }
     }
 
+    /// Releases the lock or transfers it to the next live waiter.
     #[inline]
     fn unlock(&self) {
         assert_mutex_context();
@@ -469,8 +474,8 @@ impl<T: ?Sized> Mutex<T> {
         let (target, restore) = {
             let mut queue = parking::queue(self.key());
             let node = queue.pop().expect("sync: queued mutex has no waiter");
-            // SAFETY: only this mutex's pinned waiter records use this key;
-            // the grantee cannot return before the matching scheduler wake.
+            // SAFETY: only this mutex's pinned waiter records use this key.
+            // The grantee cannot return before the matching scheduler wake.
             let waiter = unsafe { &*node.data.cast::<MutexWaiter>() };
             let target = WakeTarget {
                 thread: waiter.thread,
@@ -500,7 +505,7 @@ impl Mutex<()> {
     pub(crate) fn owned_by_current(&self) -> bool {
         let Some(current) = Self::current_lifetime() else {
             // Native mutexes permit uncontended early-boot use. Before scheduler
-            // publication only the bootstrap CPU runs; no TCB exists to retain.
+            // publication only the bootstrap CPU runs. No TCB exists to retain.
             return sched::in_bootstrap() && self.owner.lock().is_none() && self.is_locked();
         };
         self.owner
@@ -611,7 +616,7 @@ fn assert_mutex_context() {
     );
 }
 
-/// Acquisition rules apply to fast paths too; otherwise code can fail only
+/// Acquisition rules also apply to fast paths. Otherwise code can fail only
 /// when contention happens. Early boot has no schedulable current thread.
 fn assert_lock_context() {
     assert_mutex_context();

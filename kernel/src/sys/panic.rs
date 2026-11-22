@@ -3,16 +3,12 @@
 //!
 //! Stops the machine, reports why, and unwinds the failing stack.
 //!
-//! A panic is the one path that cannot rely on the rest of the kernel working.
-//! The first CPU to arrive claims ownership, stops every other CPU with an IPI
-//! so nothing can keep mutating state or writing to the console, force-releases
-//! the log sink registry in case the crash happened while it was held, and only
-//! then reports. Every line goes straight to the console sinks through
-//! [`klog::emergency`], bypassing severity filters entirely.
-//!
+//! The first CPU to claim panic ownership asks its peers to stop through the
+//! architecture IPI path and waits a bounded time. Report lines go directly
+//! through [`klog::emergency`] so a stopped CPU can still own a console lock.
 
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use limine::request::ExecutableFileRequest;
 use xmas_elf::{ElfFile, sections::*, symbol_table::*};
@@ -27,9 +23,8 @@ use crate::{
 #[unsafe(link_section = ".requests")]
 static KERNEL_FILE: ExecutableFileRequest = ExecutableFileRequest::new();
 
-/// Atomic flag to indicate a kernel panic is active.
-static IN_PANIC: AtomicBool = AtomicBool::new(false);
-static PANIC_OWNER: AtomicUsize = AtomicUsize::new(usize::MAX);
+const NO_PANIC_OWNER: usize = usize::MAX;
+static PANIC_OWNER: AtomicUsize = AtomicUsize::new(NO_PANIC_OWNER);
 static PANIC_STOPPED_CPUS: AtomicUsize = AtomicUsize::new(0);
 const BACKTRACE_STACK_WINDOW: usize = 256 * 1024;
 const PANIC_SHOOTDOWN_SPINS: usize = 1_000_000;
@@ -45,86 +40,19 @@ macro_rules! plog {
     };
 }
 
-/// x86_64-specific unwind function.
-///
-/// Iterates backwards through the stack, logging the symbol at each level.
-/// *Max backtrace depth is currently set to 32 function calls.*
-#[cfg(target_arch = "x86_64")]
-fn perform_bt(symtab: Option<&[Entry64]>, kfile: Option<&ElfFile>) {
-    let mut rbp: usize;
-    let rsp: usize;
-
-    // SAFETY: these instructions only snapshot the current frame and stack
-    // pointers into declared output registers.
-    unsafe {
-        core::arch::asm!("mov {}, rbp", out(reg) rbp);
-        core::arch::asm!("mov {}, rsp", out(reg) rsp);
-    }
-
-    if !frame_ptr_in_bounds(rbp, rsp) {
-        return;
-    }
-
-    plog!("BACKTRACE:");
-
-    for depth in 0..32 {
-        let next_rbp_addr = rbp;
-        let rip_addr = match rbp.checked_add(core::mem::size_of::<usize>()) {
-            Some(addr) if frame_ptr_in_bounds(addr, rsp) => addr,
-            _ => break,
-        };
-
-        // SAFETY: both addresses passed `frame_ptr_in_bounds` for the current
-        // stack window and are naturally aligned frame slots.
-        let next_rbp = unsafe { *(next_rbp_addr as *const usize) };
-        // SAFETY: `rip_addr` was separately bounds-checked above.
-        let rip = unsafe { *(rip_addr as *const usize) };
-
-        if rip == 0 {
-            break;
-        }
-
-        let name = if let (Some(symtab), Some(kfile)) = (symtab, kfile) {
-            symtab
-                .iter()
-                .find(|data| {
-                    let value = data.value() as usize;
-                    let size = data.size() as usize;
-                    rip >= value && rip < value.saturating_add(size)
-                })
-                .and_then(|data| data.get_name(kfile).ok())
-                .map(|raw| rustc_demangle::demangle(raw))
-        } else {
-            None
-        };
-
-        if let Some(name) = name {
-            plog!("{:>2}: 0x{:016x} - {:#}", depth, rip, name);
-        } else {
-            plog!("{depth:>2}: 0x{rip:016x} - <unknown>");
-        }
-
-        if !frame_ptr_in_bounds(next_rbp, rsp) || next_rbp <= rbp {
-            break;
-        }
-        rbp = next_rbp;
-    }
-}
-
-/// riscv64-specific unwind function.
-///
-/// Iterates backwards through the stack, logging the symbol at each level.
-/// *Max backtrace depth is currently set to 32 function calls.*
-#[cfg(target_arch = "riscv64")]
+/// Walks up to 32 frames, using the architecture's saved frame layout.
 fn perform_bt(symtab: Option<&[Entry64]>, kfile: Option<&ElfFile>) {
     let mut fp: usize;
     let sp: usize;
+    const WORD: usize = size_of::<usize>();
 
     // SAFETY: these instructions only snapshot the current frame and stack
     // pointers into declared output registers.
     unsafe {
-        core::arch::asm!("mv {}, fp", out(reg) fp);
-        core::arch::asm!("mv {}, sp", out(reg) sp);
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("mov {}, rbp", "mov {}, rsp", out(reg) fp, out(reg) sp);
+        #[cfg(target_arch = "riscv64")]
+        core::arch::asm!("mv {}, fp", "mv {}, sp", out(reg) fp, out(reg) sp);
     }
 
     if !frame_ptr_in_bounds(fp, sp) {
@@ -132,19 +60,20 @@ fn perform_bt(symtab: Option<&[Entry64]>, kfile: Option<&ElfFile>) {
     }
 
     plog!("BACKTRACE:");
-
     for depth in 0..32 {
-        let rip_addr = match fp.checked_sub(core::mem::size_of::<usize>()) {
-            Some(addr) if frame_ptr_in_bounds(addr, sp) => addr,
-            _ => break,
+        #[cfg(target_arch = "x86_64")]
+        let slots = (fp.checked_add(WORD), Some(fp));
+        #[cfg(target_arch = "riscv64")]
+        let slots = (fp.checked_sub(WORD), fp.checked_sub(2 * WORD));
+        let (Some(ip_slot), Some(fp_slot)) = slots else {
+            break;
         };
-        let prev_fp_addr = match fp.checked_sub(2 * core::mem::size_of::<usize>()) {
-            Some(addr) if frame_ptr_in_bounds(addr, sp) => addr,
-            _ => break,
-        };
-        // SAFETY: `rip_addr` passed the current stack-window bounds check.
-        let rip = unsafe { *(rip_addr as *const usize) };
+        if !frame_ptr_in_bounds(ip_slot, sp) || !frame_ptr_in_bounds(fp_slot, sp) {
+            break;
+        }
 
+        // SAFETY: both slots are aligned and inside the current stack window.
+        let (rip, next_fp) = unsafe { (*(ip_slot as *const usize), *(fp_slot as *const usize)) };
         if rip == 0 {
             break;
         }
@@ -169,15 +98,14 @@ fn perform_bt(symtab: Option<&[Entry64]>, kfile: Option<&ElfFile>) {
             plog!("{depth:>2}: 0x{rip:016x} - <unknown>");
         }
 
-        // SAFETY: `prev_fp_addr` passed the current stack-window bounds check.
-        let next_fp = unsafe { *(prev_fp_addr as *const usize) };
-        if !frame_ptr_in_bounds(next_fp, sp) || next_fp <= fp {
+        if next_fp <= fp || !frame_ptr_in_bounds(next_fp, sp) {
             break;
         }
         fp = next_fp;
     }
 }
 
+/// Checks whether an aligned frame slot can be read within the stack bounds.
 #[inline(always)]
 fn frame_ptr_in_bounds(ptr: usize, stack_ptr: usize) -> bool {
     if ptr == 0 || !ptr.is_multiple_of(core::mem::align_of::<usize>()) || ptr < stack_ptr {
@@ -203,7 +131,7 @@ fn frame_ptr_in_bounds(ptr: usize, stack_ptr: usize) -> bool {
         }
     }
 
-    // Boot and early-trap stacks are not thread-owned; fall back to a bounded
+    // For boot and early-trap stacks, fall back to a bounded
     // window above the current stack pointer.
     ptr.saturating_sub(stack_ptr) < BACKTRACE_STACK_WINDOW
 }
@@ -217,13 +145,10 @@ fn panic_loop() -> ! {
     }
 }
 
+/// Stops a peer that takes a trap after a CPU has claimed panic ownership.
 pub(crate) fn halt_if_panicking() {
-    if !IN_PANIC.load(Ordering::Acquire) {
-        return;
-    }
-
-    let cpu_id = arch::thiscpu_opt().map(|cpu| cpu.id).unwrap_or(0);
-    if cpu_id == PANIC_OWNER.load(Ordering::Acquire) {
+    let owner = PANIC_OWNER.load(Ordering::Acquire);
+    if owner == NO_PANIC_OWNER || arch::thiscpu_opt().map_or(0, |cpu| cpu.id) == owner {
         return;
     }
 
@@ -231,19 +156,7 @@ pub(crate) fn halt_if_panicking() {
     panic_loop();
 }
 
-fn shoot_down_other_cpus(owner: usize) {
-    let total = smp::cpu_count();
-    if total <= 1 {
-        return;
-    }
-
-    for cpu_id in 0..total {
-        if cpu_id != owner {
-            let _ = smp::send_ipi(halt_if_panicking, smp::IpiTarget::Single(cpu_id));
-        }
-    }
-}
-
+/// Waits briefly for peers to acknowledge the panic.
 fn wait_for_other_cpus() {
     let expected = smp::online_cpus().saturating_sub(1);
     for _ in 0..PANIC_SHOOTDOWN_SPINS {
@@ -255,19 +168,12 @@ fn wait_for_other_cpus() {
     }
 }
 
+/// Nudges peers into their trap entry points without using the IPI registry.
 fn prepare_panic_output() {
-    let owner = arch::thiscpu_opt().map(|cpu| cpu.id).unwrap_or(0);
-    PANIC_OWNER.store(owner, Ordering::Release);
-    PANIC_STOPPED_CPUS.store(0, Ordering::Release);
-
     klog::enter_panic_mode();
-    shoot_down_other_cpus(owner);
-    wait_for_other_cpus();
-
-    // SAFETY: every other CPU has stopped or been abandoned, so stale lock
-    // owners cannot resume after panic recovery force-unlocks them.
-    unsafe {
-        klog::force_unlock_for_panic();
+    if smp::online_cpus() > 1 {
+        arch::send_ipi_all_excluding_self();
+        wait_for_other_cpus();
     }
 }
 
@@ -319,10 +225,16 @@ fn print_context(info: &PanicInfo<'_>) {
     plog!("");
 }
 
+/// Elects the panic owner, reports the failure, and stops the machine.
 #[doc(hidden)]
 #[panic_handler]
 fn rust_panic(info: &PanicInfo) -> ! {
-    if IN_PANIC.swap(true, Ordering::AcqRel) {
+    arch::irqset(false);
+    let cpu_id = arch::thiscpu_opt().map_or(0, |cpu| cpu.id);
+    if PANIC_OWNER
+        .compare_exchange(NO_PANIC_OWNER, cpu_id, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
         halt_if_panicking();
         panic_loop();
     }

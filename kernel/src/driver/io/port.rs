@@ -1,8 +1,8 @@
 //! Architectural port I/O.
 //!
 //! Port access exists only on x86. On other architectures the entry points
-//! report [`Error::Unsupported`] so a driver that is compiled for both can
-//! detect the difference at run time instead of failing to build.
+//! report [`Unsupported`](crate::driver::error::Error::Unsupported),
+//! which lets a portable driver detect support at run time.
 
 #[cfg(not(target_arch = "x86_64"))]
 use super::super::error::Error;

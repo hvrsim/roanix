@@ -46,7 +46,8 @@ pub(crate) use pipe::{PipeEnd, PipeError};
 pub(crate) use signal::SignalFd;
 pub(crate) use timerfd::TimerFd;
 
-static NEXT_PID: AtomicUsize = AtomicUsize::new(1);
+const INIT_PID: usize = 1;
+static NEXT_USER_TASK_ID: AtomicUsize = AtomicUsize::new(INIT_PID + 1);
 static PROCESSES: Once<Mutex<ProcessRegistry>> = Once::new();
 pub(crate) const MAX_FILES: usize = 1024;
 
@@ -68,6 +69,8 @@ pub enum Error {
     InvalidArgument,
     /// The process descriptor table is full.
     TooManyFiles,
+    /// All userspace process and thread IDs have been assigned.
+    TaskIdsExhausted,
     /// A descriptor number does not name an open descriptor.
     BadFileDescriptor,
     /// The selected process does not exist.
@@ -101,6 +104,7 @@ impl fmt::Display for Error {
             Self::UnsupportedElf => formatter.write_str("unsupported ELF image"),
             Self::InvalidArgument => formatter.write_str("invalid process argument"),
             Self::TooManyFiles => formatter.write_str("process file table is full"),
+            Self::TaskIdsExhausted => formatter.write_str("userspace task ID space exhausted"),
             Self::BadFileDescriptor => formatter.write_str("bad file descriptor"),
             Self::NoSuchProcess => formatter.write_str("process does not exist"),
             Self::NoChild => formatter.write_str("no matching child process"),
@@ -288,7 +292,7 @@ impl ProcessRegistry {
 
 impl Process {
     fn new_root(address_space: Arc<VmSpace>, executable: FileRef) -> Arc<Self> {
-        let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+        let pid = INIT_PID;
         let cwd = WorkingDirectory {
             path: b"/".to_vec(),
             anchor: crate::fs::root_anchor().expect("proc: root filesystem unavailable"),
@@ -329,7 +333,7 @@ impl Process {
     }
 
     fn fork_from(parent: &Arc<Self>, address_space: Arc<VmSpace>) -> Result<Arc<Self>> {
-        let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+        let pid = allocate_user_task_id()?;
         let process = Arc::new(Self {
             pid,
             address_space: IrqSpinLock::new(address_space),
@@ -1001,6 +1005,15 @@ pub(crate) fn set_current_thread_pointer(pointer: u64) -> Result<()> {
     Ok(())
 }
 
+/// Assigns a unique positive userspace ID to a process or a secondary thread.
+fn allocate_user_task_id() -> Result<usize> {
+    NEXT_USER_TASK_ID
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            (id <= i32::MAX as usize).then_some(id + 1)
+        })
+        .map_err(|_| Error::TaskIdsExhausted)
+}
+
 /// Forks the current process with a lazy-COW address space.
 pub(crate) fn fork_current(frame: &TrapFrame) -> Result<usize> {
     let parent = current().ok_or(Error::InvalidArgument)?;
@@ -1025,6 +1038,7 @@ pub(crate) fn create_thread(entry: u64, stack: u64, thread_pointer: u64) -> Resu
     }
     Ok(sched::run_user_thread(
         process,
+        allocate_user_task_id()?,
         entry,
         stack,
         thread_pointer,

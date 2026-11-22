@@ -1,7 +1,7 @@
 //! Execution restrictions shared by interrupts, locks, and blocking operations.
 //!
 //! Scheduler priority does not grant access to protected data. Local IRQ
-//! masking excludes local hard handlers only; an SMP lock is still needed for
+//! masking excludes local hard handlers. An SMP lock is still needed for
 //! shared state. These guards are thread-affine and must not cross a wait.
 
 use core::{marker::PhantomData, sync::atomic::Ordering};
@@ -51,6 +51,7 @@ impl IrqGuard {
         self.release()
     }
 
+    /// Releases one nesting level and returns whether to re-enable local IRQs.
     fn release(&mut self) -> bool {
         if !self.active {
             return false;

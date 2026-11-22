@@ -14,6 +14,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     array,
+    cell::Cell,
     ptr::NonNull,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
@@ -32,14 +33,20 @@ use crate::{
         sync::{Mutex, Once},
         thread::{
             AllThreadAdapter, ExitedThreadAdapter, Thread, ThreadAdapter, ThreadClass, ThreadFlags,
-            ThreadName, ThreadState, WakeResult, allocate_forked_user_thread, allocate_thread,
-            allocate_user_thread, free_thread, idle_task,
+            ThreadName, ThreadState, UserStart, WakeResult, allocate_thread, allocate_user_thread,
+            free_thread, idle_task,
         },
     },
 };
 
 type TrapFrame = crate::arch::cpu::TrapFrame;
 type ThreadPtr = NonNull<Thread>;
+
+/// Tests one logical CPU bit in a userspace affinity mask.
+pub(super) fn mask_contains(mask: &[u8], cpu_id: usize) -> bool {
+    mask.get(cpu_id / 8)
+        .is_some_and(|byte| byte & (1 << (cpu_id % 8)) != 0)
+}
 
 const PRIO_MIN: i32 = -20;
 const PRIO_MAX: i32 = 20;
@@ -81,6 +88,8 @@ const SCHED_STEAL_THRESHOLD: usize = 2;
 /// candidate. Steal selection runs with two CPU locks held, so the scan is
 /// bounded rather than walking an arbitrarily long queue.
 const RUNQ_CANDIDATE_SCAN: usize = 16;
+/// Caps forced migration attempts during one trap return.
+const AFFINITY_MIGRATION_BUDGET: usize = 16;
 
 const PRI_BATCH_RANGE: usize = (MAX_BATCH - MIN_BATCH + 1) as usize;
 const SCHED_PRI_CPU_RANGE: u32 = PRI_BATCH_RANGE as u32 - SCHED_PRI_NRESV;
@@ -103,12 +112,14 @@ impl Drop for ReapNotice {
     }
 }
 
+/// How a runnable thread arrived and where to place it in its queue.
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum EnqueueKind {
     Normal,
     Preempted,
 }
 
+/// Requests a scheduling decision or a local timer deadline update.
 #[derive(Copy, Clone)]
 enum CpuKick {
     Resched,
@@ -125,6 +136,7 @@ impl EnqueueKind {
     }
 }
 
+/// Boot-time tuning values shared by the per-CPU schedulers.
 #[derive(Copy, Clone)]
 struct SchedulerConfig {
     sched_slice_ns: u64,
@@ -158,6 +170,55 @@ impl SchedulerConfig {
     }
 }
 
+/// Thread fields serialized by the owning CPU's scheduler lock.
+///
+/// Access during migration requires both CPU locks. Each cell supports nested
+/// shared borrows, for example when a queue operation inspects the same thread
+/// while its caller is updating accounting. Other subsystems use the thread's
+/// separately synchronized fields.
+pub(super) struct SchedulingState {
+    base_priority: Cell<u8>,
+    ithread_base_priority: u8,
+    lent_priority: Cell<u8>,
+    boost_count: Cell<u32>,
+    rqindex: Cell<u8>,
+    slice_ended: Cell<bool>,
+    slice_ns: Cell<u64>,
+    cpu_window_start_ns: Cell<u64>,
+    cpu_last_update_ns: Cell<u64>,
+    sleep_start_ns: Cell<u64>,
+    slptime_ns: Cell<u64>,
+    runtime_ns: Cell<u64>,
+    cpu_estimate: Cell<u64>,
+}
+
+impl SchedulingState {
+    /// Initializes the accounting window and queue priority before publication.
+    pub(super) fn new(priority: u8, now_ns: u64) -> Self {
+        Self {
+            base_priority: Cell::new(priority),
+            ithread_base_priority: priority,
+            lent_priority: Cell::new(u8::MAX),
+            boost_count: Cell::new(0),
+            rqindex: Cell::new(priority),
+            slice_ended: Cell::new(false),
+            slice_ns: Cell::new(0),
+            cpu_window_start_ns: Cell::new(now_ns),
+            cpu_last_update_ns: Cell::new(now_ns),
+            sleep_start_ns: Cell::new(0),
+            slptime_ns: Cell::new(0),
+            runtime_ns: Cell::new(0),
+            cpu_estimate: Cell::new(0),
+        }
+    }
+
+    /// Publishes the better of the computed and inherited priorities.
+    fn refresh_priority(&self, thread: &Thread) {
+        thread.set_priority(self.base_priority.get().min(self.lent_priority.get()));
+    }
+}
+
+/// Intrusive list of exited records ready for reclamation.
 struct ExitedThreads {
     list: LinkedList<ExitedThreadAdapter>,
 }
@@ -182,12 +243,11 @@ impl ExitedThreads {
     }
 
     fn pop(&mut self) -> Option<ThreadPtr> {
-        self.list
-            .pop_front()
-            .map(|thread| NonNull::new(UnsafeRef::into_raw(thread)).expect("sched: null exit link"))
+        self.list.pop_front().map(linked_thread_ptr)
     }
 }
 
+/// Per-priority FIFO queues with a bitmap for finding occupied buckets.
 struct RunQueue {
     len: usize,
     bits: [u64; 4],
@@ -203,16 +263,17 @@ impl RunQueue {
         }
     }
 
+    /// Links a ready thread at the chosen end of its priority bucket.
     fn push(&mut self, bucket: u8, thread: ThreadPtr, push_front: bool) {
-        let thread_ref = thread_ref(thread);
+        let thread_ref = thread_ref(&thread);
         assert!(
             !thread_ref.is_runq_linked(),
             "sched: thread {} already linked before enqueue (state={:?} cpu={} rqindex={} priority={})",
             thread_ref.id,
-            thread_ref.state,
+            thread_ref.observed_state(),
             thread_ref.cpu(),
-            thread_ref.rqindex,
-            thread_ref.priority,
+            thread_ref.scheduling.rqindex.get(),
+            thread_ref.priority(),
         );
         let index = usize::from(bucket);
         self.bits[index / 64] |= 1u64 << (index % 64);
@@ -227,17 +288,18 @@ impl RunQueue {
         self.len += 1;
     }
 
+    /// Unlinks a ready thread and reports whether the bucket became empty.
     fn remove(&mut self, bucket: u8, thread: ThreadPtr) -> bool {
         let index = usize::from(bucket);
-        let thread_ref = thread_ref(thread);
+        let thread_ref = thread_ref(&thread);
         assert!(
             thread_ref.is_runq_linked(),
             "sched: thread {} not linked before dequeue (state={:?} cpu={} rqindex={} priority={})",
             thread_ref.id,
-            thread_ref.state,
+            thread_ref.observed_state(),
             thread_ref.cpu(),
-            thread_ref.rqindex,
-            thread_ref.priority,
+            thread_ref.scheduling.rqindex.get(),
+            thread_ref.priority(),
         );
         // SAFETY: the run-queue link is known to be linked in this exact queue,
         // and the queue is exclusively borrowed.
@@ -258,8 +320,8 @@ impl RunQueue {
         let bucket = self.first_occupied_bucket(start, end)?;
         self.queues[usize::from(bucket)]
             .front()
-            .get()
-            .map(NonNull::from)
+            .clone_pointer()
+            .map(linked_thread_ptr)
     }
 
     /// Finds the first non-empty run-queue bucket with at most four bitmap
@@ -297,7 +359,15 @@ impl RunQueue {
     ///
     /// Only occupied buckets are visited, and each bucket's scan is bounded so
     /// one long queue cannot stall a caller holding two CPU locks.
-    fn first_in_range_if<F>(&self, start: u8, end: u8, mut pred: F) -> Option<ThreadPtr>
+    fn first_in_range_if<F>(&self, start: u8, end: u8, pred: F) -> Option<ThreadPtr>
+    where
+        F: FnMut(ThreadPtr) -> bool,
+    {
+        self.find_in_range(start, end, RUNQ_CANDIDATE_SCAN, pred)
+    }
+
+    /// Walks occupied buckets with a caller-supplied per-bucket scan limit.
+    fn find_in_range<F>(&self, start: u8, end: u8, limit: usize, mut pred: F) -> Option<ThreadPtr>
     where
         F: FnMut(ThreadPtr) -> bool,
     {
@@ -305,14 +375,16 @@ impl RunQueue {
         loop {
             let bucket = self.first_occupied_bucket(cursor, end)?;
 
-            for thread in self.queues[usize::from(bucket)]
-                .iter()
-                .take(RUNQ_CANDIDATE_SCAN)
-            {
-                let thread = NonNull::from(thread);
+            let mut candidates = self.queues[usize::from(bucket)].front();
+            for _ in 0..limit {
+                let Some(pointer) = candidates.clone_pointer() else {
+                    break;
+                };
+                let thread = linked_thread_ptr(pointer);
                 if pred(thread) {
                     return Some(thread);
                 }
+                candidates.move_next();
             }
 
             cursor = bucket.checked_add(1)?;
@@ -331,6 +403,7 @@ impl RunQueue {
         })
     }
 
+    /// Searches the circular timeshare range from the pick cursor.
     fn first_timeshare_if<F>(&self, pick_cursor: u8, mut pred: F) -> Option<ThreadPtr>
     where
         F: FnMut(ThreadPtr) -> bool,
@@ -352,7 +425,7 @@ impl RunQueue {
 /// Per-CPU scheduler state that remote CPUs read without taking the owning
 /// CPU's lock.
 ///
-/// Load surveys run on every wake and every balance attempt; publishing these
+/// Load surveys run on every wake and balance attempt. Publishing these
 /// counters atomically keeps those surveys free of cross-CPU lock traffic.
 /// The record lives in [`crate::sys::smp::CoreLocal`] so it is cache-line
 /// separated from other CPUs' summaries.
@@ -388,7 +461,9 @@ fn cpu_summary(cpu_id: usize) -> &'static CpuSummary {
         .sched_summary
 }
 
+/// Per-CPU queues, load accounting, and trap handoff state under one IRQ lock.
 struct CpuState {
+    id: usize,
     runq: RunQueue,
     current: Option<ThreadPtr>,
     idle: Option<ThreadPtr>,
@@ -405,6 +480,8 @@ struct CpuState {
     // replacement. Remote CPUs must not migrate it until the trap return has
     // switched stacks, or two CPUs would execute the same kernel stack.
     unwinding: Option<ThreadPtr>,
+    // Keep a timer armed until queued affinity changes have been processed.
+    affinity_pending: bool,
     need_resched: bool,
     summary: &'static CpuSummary,
 }
@@ -419,6 +496,7 @@ impl CpuState {
         let online = cpu_id == 0;
         summary.online.store(online, Ordering::Release);
         Self {
+            id: cpu_id,
             runq: RunQueue::new(),
             current: None,
             idle: None,
@@ -432,6 +510,7 @@ impl CpuState {
             ts_ticks: 0,
             next_statclock_ns: 0,
             unwinding: None,
+            affinity_pending: false,
             need_resched: false,
             summary,
         }
@@ -447,8 +526,8 @@ impl CpuState {
         self.summary.load.store(self.load, Ordering::Relaxed);
     }
 
-    fn set_idle(&mut self, idle: &'static mut Thread) {
-        self.idle = Some(NonNull::from(idle));
+    fn set_idle(&mut self, idle: ThreadPtr) {
+        self.idle = Some(idle);
     }
 
     fn idle_thread(&self) -> ThreadPtr {
@@ -459,6 +538,7 @@ impl CpuState {
         self.current
     }
 
+    /// Checks whether newly queued work needs an earlier scheduler deadline.
     fn needs_deadline_refresh(&self, had_runnable: bool) -> bool {
         if had_runnable || self.need_resched {
             return false;
@@ -467,35 +547,61 @@ impl CpuState {
         let Some(current) = self.current else {
             return false;
         };
-        let current = thread_ref(current);
-        current.state == ThreadState::Running && !current.is_idle()
+        let current = thread_ref(&current);
+        current.observed_state() == ThreadState::Running && !current.is_idle()
+    }
+
+    fn wake_kick(&self, reschedule: bool, had_runnable: bool) -> Option<(usize, CpuKick)> {
+        if reschedule {
+            Some((self.id, CpuKick::Resched))
+        } else if self.needs_deadline_refresh(had_runnable) {
+            Some((self.id, CpuKick::Deadline))
+        } else {
+            None
+        }
     }
 
     fn is_immediately_available(&self) -> bool {
         !self.runq.has_runnable()
             && self
                 .current
-                .map(|thread| thread_ref(thread).is_idle())
+                .map(|thread| thread_ref(&thread).is_idle())
                 .unwrap_or(true)
     }
 
+    /// Picks the highest-ranked thread eligible to run on this CPU.
     fn best_runnable(&self) -> Option<ThreadPtr> {
+        if self.affinity_pending {
+            let eligible = |candidate: ThreadPtr| {
+                let thread = thread_ref(&candidate);
+                thread.allows_cpu(self.id) || !thread.can_migrate()
+            };
+            return self
+                .runq
+                .first_in_range_if(0, MAX_INTERACT, &eligible)
+                .or_else(|| self.runq.first_timeshare_if(self.ts_pick_cursor, &eligible))
+                .or_else(|| self.runq.first_in_range_if(MIN_IDLE, MAX_IDLE, eligible));
+        }
         self.runq
             .first_in_range(0, MAX_INTERACT)
             .or_else(|| self.runq.first_timeshare(self.ts_pick_cursor))
             .or_else(|| self.runq.first_in_range(MIN_IDLE, MAX_IDLE))
     }
 
+    /// Selects the local replacement and records the outgoing stack handoff.
     fn take_next_thread(&mut self, cpu_id: usize, now_ns: u64) -> ThreadPtr {
         let previous = self.current;
         let next = self.best_runnable().unwrap_or_else(|| self.idle_thread());
-        if !thread_ref(next).is_idle() {
+        if !thread_ref(&next).is_idle() {
             self.dequeue_thread(next);
         }
 
-        thread_mut(next).mark_running(cpu_id, now_ns);
-        let previous_was_idle = previous.map(thread_ref).is_none_or(Thread::is_idle);
-        if thread_ref(next).is_idle() {
+        thread_ref(&next).mark_running(cpu_id, now_ns);
+        let previous_was_idle = previous
+            .as_ref()
+            .map(thread_ref)
+            .is_none_or(Thread::is_idle);
+        if thread_ref(&next).is_idle() {
             self.next_statclock_ns = 0;
         } else if previous_was_idle || self.next_statclock_ns == 0 {
             self.next_statclock_ns = now_ns.saturating_add(SCHED_STAT_INTERVAL_NS);
@@ -505,37 +611,41 @@ impl CpuState {
         next
     }
 
+    /// Removes a thread and advances the timeshare cursor if its bucket drained.
     fn dequeue_thread(&mut self, thread: ThreadPtr) {
-        let thread_ref = thread_ref(thread);
-        let emptied = self.runq.remove(thread_ref.rqindex, thread);
-        if (MIN_BATCH..=MAX_BATCH).contains(&thread_ref.rqindex)
+        let bucket = thread_ref(&thread).scheduling.rqindex.get();
+        let emptied = self.runq.remove(bucket, thread);
+        if (MIN_BATCH..=MAX_BATCH).contains(&bucket)
             && emptied
-            && self.ts_pick_cursor + MIN_BATCH == thread_ref.rqindex
+            && self.ts_pick_cursor + MIN_BATCH == bucket
         {
             self.advance_pick_cursor(true);
         }
     }
 
-    fn enqueue_existing(&mut self, thread: &mut Thread, kind: EnqueueKind) {
+    /// Requeues a thread already accounted for in this CPU's load.
+    fn enqueue_existing(&mut self, pointer: ThreadPtr, kind: EnqueueKind) {
+        let thread = thread_ref(&pointer);
         if thread.is_runq_linked() {
             assert_eq!(
-                thread.state,
+                thread.observed_state(),
                 ThreadState::Ready,
                 "sched: linked thread {} in unexpected state {:?}",
                 thread.id,
-                thread.state,
+                thread.observed_state(),
             );
             return;
         }
-        let bucket = self.queue_bucket(thread.priority, kind);
-        thread.mark_ready(bucket);
-        self.runq
-            .push(bucket, NonNull::from(thread), kind.push_front());
+        let bucket = self.queue_bucket(thread.priority(), kind);
+        thread.publish_state(ThreadState::Ready);
+        thread.scheduling.rqindex.set(bucket);
+        self.runq.push(bucket, pointer, kind.push_front());
+        self.affinity_pending |= !thread.allows_cpu(self.id);
     }
 
-    fn adopt_thread(&mut self, thread: &mut Thread, kind: EnqueueKind) {
+    fn adopt_thread(&mut self, thread: ThreadPtr, kind: EnqueueKind) {
         self.enqueue_existing(thread, kind);
-        if thread.counts_towards_load() {
+        if thread_ref(&thread).counts_towards_load() {
             self.load += 1;
             self.sysload += 1;
             self.publish_load();
@@ -550,11 +660,12 @@ impl CpuState {
         }
     }
 
+    /// Records higher-priority work and reports whether it needs an immediate kick.
     fn consider_preemption(&mut self, priority: u8, remote: bool) -> bool {
         let Some(current) = self.current else {
             return false;
         };
-        let current_priority = thread_ref(current).priority;
+        let current_priority = thread_ref(&current).priority();
         if priority >= current_priority {
             return false;
         }
@@ -563,13 +674,14 @@ impl CpuState {
         should_preempt(priority, current_priority, remote)
     }
 
+    /// Also permits an immediate kick for a waking interactive peer at equal priority.
     fn consider_wakeup_preemption(
         &mut self,
         thread: &Thread,
         latency_sensitive: bool,
         remote: bool,
     ) -> bool {
-        if self.consider_preemption(thread.priority, remote) {
+        if self.consider_preemption(thread.priority(), remote) {
             return true;
         }
         if !latency_sensitive {
@@ -579,12 +691,12 @@ impl CpuState {
         let Some(current) = self.current else {
             return false;
         };
-        let current = thread_ref(current);
-        if thread.priority != current.priority
-            || thread.priority > MAX_INTERACT
+        let current = thread_ref(&current);
+        if thread.priority() != current.priority()
+            || thread.priority() > MAX_INTERACT
             || thread.class != ThreadClass::Timeshare
             || current.class != ThreadClass::Timeshare
-            || current.state != ThreadState::Running
+            || current.observed_state() != ThreadState::Running
         {
             return false;
         }
@@ -593,6 +705,7 @@ impl CpuState {
         true
     }
 
+    /// Maps batch priorities into the rotating timeshare buckets.
     fn queue_bucket(&self, priority: u8, kind: EnqueueKind) -> u8 {
         if !(MIN_BATCH..=MAX_BATCH).contains(&priority) {
             return priority;
@@ -612,6 +725,7 @@ impl CpuState {
         MIN_BATCH + index as u8
     }
 
+    /// Skips empty timeshare buckets before the insertion cursor.
     fn advance_pick_cursor(&mut self, mut emptied_current: bool) {
         while self.ts_pick_cursor != self.ts_insert_cursor {
             if emptied_current {
@@ -631,6 +745,7 @@ impl CpuState {
         }
     }
 
+    /// Rotates the insertion cursor once the previous epoch has drained.
     fn advance_timeshare_epoch(&mut self, ticks: u64) {
         if ticks == 0 || self.ts_insert_cursor != self.ts_pick_cursor {
             return;
@@ -645,6 +760,7 @@ impl CpuState {
         self.advance_pick_cursor(false);
     }
 
+    /// Counts elapsed statclock ticks and advances the next deadline.
     fn advance_statclock(&mut self, now_ns: u64) -> u64 {
         if self.next_statclock_ns == 0 || now_ns < self.next_statclock_ns {
             return 0;
@@ -669,14 +785,27 @@ impl CpuState {
         config.slice_for_load(runnable_load)
     }
 
-    fn steal_candidate(&self) -> Option<ThreadPtr> {
+    fn can_move_queued(&self, candidate: ThreadPtr) -> bool {
+        // The outgoing thread can be on a run queue before it has switched
+        // stacks. The next trap on its owner CPU completes that handoff.
+        self.current != Some(candidate)
+            && self.unwinding != Some(candidate)
+            && thread_ref(&candidate).can_migrate()
+    }
+
+    fn affinity_candidate(&self, dst_cpu: Option<usize>) -> Option<ThreadPtr> {
+        self.runq
+            .find_in_range(0, MAX_IDLE, usize::MAX, |candidate| {
+                let thread = thread_ref(&candidate);
+                self.can_move_queued(candidate)
+                    && !thread.allows_cpu(self.id)
+                    && dst_cpu.is_none_or(|cpu| thread.allows_cpu(cpu))
+            })
+    }
+
+    fn steal_candidate(&self, dst_cpu: usize) -> Option<ThreadPtr> {
         let can_steal = |candidate: ThreadPtr| {
-            // During trap return, the outgoing `current` thread can be briefly
-            // requeued before the CPU commits to its replacement. Never allow
-            // a still-executing stack to migrate to another CPU.
-            self.current != Some(candidate)
-                && self.unwinding != Some(candidate)
-                && thread_ref(candidate).can_migrate()
+            self.can_move_queued(candidate) && thread_ref(&candidate).allows_cpu(dst_cpu)
         };
 
         self.runq
@@ -685,6 +814,7 @@ impl CpuState {
     }
 }
 
+/// Scheduler state embedded in a CPU's permanent core-local record.
 pub(crate) struct PerCpuScheduler {
     state: IrqSpinLock<CpuState>,
 }
@@ -697,9 +827,10 @@ impl PerCpuScheduler {
     }
 }
 
+/// Global scheduler configuration, thread IDs, and per-CPU queue references.
 struct Scheduler {
     cpu_count: usize,
-    next_tid: AtomicUsize,
+    next_kernel_tid: AtomicUsize,
     config: SchedulerConfig,
     /// Direct per-CPU scheduler pointers.
     ///
@@ -729,13 +860,15 @@ impl Scheduler {
 
         Self {
             cpu_count,
-            next_tid: AtomicUsize::new(1),
+            // Kernel thread IDs sit above the positive userspace ID range.
+            next_kernel_tid: AtomicUsize::new(i32::MAX as usize + 1),
             config: SchedulerConfig::new(),
             cpus,
             retired_address_spaces: Mutex::new(Vec::new()),
         }
     }
 
+    /// Creates the initial scheduler threads before CPUs begin dispatch.
     fn bootstrap<F, R>(&self, init_task: F)
     where
         F: FnOnce() -> R + Send + 'static,
@@ -809,6 +942,7 @@ impl Scheduler {
         }
     }
 
+    /// Assigns a thread ID and builds the stack and initial kernel frame.
     fn alloc_thread<F, R>(
         &self,
         cpu_id: usize,
@@ -816,11 +950,11 @@ impl Scheduler {
         priority: u8,
         flags: ThreadFlags,
         task: F,
-    ) -> &'static mut Thread
+    ) -> ThreadPtr
     where
         F: FnOnce() -> R + Send + 'static,
     {
-        let tid = self.next_tid.fetch_add(1, Ordering::Relaxed);
+        let tid = self.next_kernel_tid.fetch_add(1, Ordering::Relaxed);
         allocate_thread(
             tid,
             cpu_id,
@@ -832,18 +966,20 @@ impl Scheduler {
         )
     }
 
+    /// Queues ordinary kernel work on a selected CPU.
     fn spawn<F, R>(&self, task: F) -> usize
     where
         F: FnOnce() -> R + Send + 'static,
     {
         self.spawn_on(
-            self.pick_spawn_cpu(),
+            self.pick_spawn_cpu(None),
             ThreadClass::Timeshare,
             MIN_INTERACT,
             task,
         )
     }
 
+    /// Queues an interrupt service thread at its assigned priority.
     fn spawn_ithread<F, R>(&self, task: F, arg: u64, priority: u8) -> usize
     where
         F: FnOnce(u64) -> R + Send + 'static,
@@ -853,7 +989,7 @@ impl Scheduler {
             "sched: ithread priority {priority} exceeds {MAX_ITHD}"
         );
         self.spawn_on(
-            self.pick_spawn_cpu(),
+            self.pick_spawn_cpu(None),
             ThreadClass::Ithread,
             priority,
             move || task(arg),
@@ -864,94 +1000,62 @@ impl Scheduler {
     where
         F: FnOnce() -> R + Send + 'static,
     {
-        let thread =
-            NonNull::from(self.alloc_thread(cpu_id, class, priority, ThreadFlags::empty(), task));
+        let thread = self.alloc_thread(cpu_id, class, priority, ThreadFlags::empty(), task);
         self.enqueue_new_thread(thread)
     }
 
-    fn spawn_user(&self, process: Arc<Process>, entry: u64, stack: u64) -> usize {
-        let cpu_id = self.pick_spawn_cpu();
-        let tid = self.next_tid.fetch_add(1, Ordering::Relaxed);
+    /// Builds a user thread and inherits affinity for thread creation and fork.
+    fn spawn_user(
+        &self,
+        process: Arc<Process>,
+        start: UserStart<'_>,
+        tid: usize,
+        thread_pointer: u64,
+    ) -> usize {
+        let affinity = if start.inherits_context() {
+            self.current_user_affinity()
+        } else {
+            None
+        };
+        let cpu_id = self.pick_spawn_cpu(affinity.as_deref());
         process.register_thread(tid);
         let thread = allocate_user_thread(
             tid,
             cpu_id,
             clock::monotonic_ns(),
             MIN_INTERACT,
-            process.nice(),
             process,
-            entry,
-            stack,
-            0,
-        );
-        self.enqueue_new_thread(NonNull::from(thread))
-    }
-
-    fn spawn_user_thread(
-        &self,
-        process: Arc<Process>,
-        entry: u64,
-        stack: u64,
-        thread_pointer: u64,
-    ) -> usize {
-        let cpu_id = self.pick_spawn_cpu();
-        let tid = self.next_tid.fetch_add(1, Ordering::Relaxed);
-        process.register_thread(tid);
-        let thread = allocate_user_thread(
-            tid,
-            cpu_id,
-            clock::monotonic_ns(),
-            MIN_INTERACT,
-            process.nice(),
-            process,
-            entry,
-            stack,
+            start,
             thread_pointer,
         );
-        #[cfg(target_arch = "x86_64")]
-        thread.fpu.save();
-        self.enqueue_new_thread(NonNull::from(thread))
+        thread_ref(&thread).swap_affinity(affinity);
+        self.enqueue_new_thread(thread)
     }
 
-    fn spawn_forked_user(
-        &self,
-        process: Arc<Process>,
-        parent_frame: &TrapFrame,
-        thread_pointer: u64,
-    ) -> usize {
-        let cpu_id = self.pick_spawn_cpu();
-        let tid = self.next_tid.fetch_add(1, Ordering::Relaxed);
-        process.register_thread(tid);
-        let thread = allocate_forked_user_thread(
-            tid,
-            cpu_id,
-            clock::monotonic_ns(),
-            MIN_INTERACT,
-            process.nice(),
-            process,
-            parent_frame,
-            thread_pointer,
-        );
-        self.enqueue_new_thread(NonNull::from(thread))
+    fn current_user_affinity(&self) -> Option<Arc<[u8]>> {
+        let _preempt = smp::disable_preemption();
+        let cpu = self.cpu(arch::thiscpu().id).lock();
+        cpu.current_thread()
+            .and_then(|thread| thread_ref(&thread).affinity())
     }
 
+    /// Publishes an initialized thread and makes it eligible to run.
     fn enqueue_new_thread(&self, thread: ThreadPtr) -> usize {
         register_thread(thread);
 
-        let tid = thread_ref(thread).id;
-        let priority = thread_ref(thread).priority;
-        let target_cpu = thread_ref(thread).cpu();
+        let tid = thread_ref(&thread).id;
+        let target_cpu = thread_ref(&thread).cpu();
         let current_cpu = arch::thiscpu_opt().map(|cpu| cpu.id);
 
         let kick = {
             let mut cpu = self.cpu(target_cpu).lock();
             let had_runnable = cpu.runq.has_runnable();
-            let thread = thread_mut(thread);
             cpu.adopt_thread(thread, EnqueueKind::Normal);
+            let priority = thread_ref(&thread).priority();
             let should_kick = cpu.consider_preemption(priority, current_cpu != Some(target_cpu));
             if !cpu.online {
                 None
-            } else if should_kick {
+            } else if should_kick || cpu.affinity_pending {
                 Some((target_cpu, CpuKick::Resched))
             } else if cpu.needs_deadline_refresh(had_runnable) {
                 Some((target_cpu, CpuKick::Deadline))
@@ -965,7 +1069,8 @@ impl Scheduler {
         tid
     }
 
-    fn pick_spawn_cpu(&self) -> usize {
+    /// Chooses an allowed online CPU, favoring the caller's CPU at similar load.
+    fn pick_spawn_cpu(&self, affinity: Option<&[u8]>) -> usize {
         if self.cpu_count == 1 {
             return 0;
         }
@@ -977,7 +1082,7 @@ impl Scheduler {
 
         for cpu_id in 0..self.cpu_count {
             let summary = self.summary(cpu_id);
-            if !summary.is_online() {
+            if !summary.is_online() || affinity.is_some_and(|mask| !mask_contains(mask, cpu_id)) {
                 continue;
             }
             let load = summary.load();
@@ -991,13 +1096,14 @@ impl Scheduler {
             }
         }
 
-        if preferred_load <= best_load.saturating_add(1) {
+        if preferred_load != usize::MAX && preferred_load <= best_load.saturating_add(1) {
             preferred
         } else {
             best_id
         }
     }
 
+    /// Selects a destination using migration pins, affinity, and current load.
     fn wake_target_cpu(&self, thread: &Thread, wake_cpu: Option<usize>, now_ns: u64) -> usize {
         let owner_cpu = thread.cpu();
         if self.cpu_count == 1 {
@@ -1016,6 +1122,7 @@ impl Scheduler {
 
         let affine = now_ns.saturating_sub(thread.last_run_ns()) <= self.config.wake_affinity_ns;
         if affine
+            && thread.allows_cpu(owner_cpu)
             && self.summary(owner_cpu).is_online()
             && self
                 .cpu(owner_cpu)
@@ -1031,7 +1138,7 @@ impl Scheduler {
 
         for cpu_id in 0..self.cpu_count {
             let summary = self.summary(cpu_id);
-            if !summary.is_online() {
+            if !summary.is_online() || !thread.allows_cpu(cpu_id) {
                 continue;
             }
             let load = summary.load();
@@ -1055,6 +1162,7 @@ impl Scheduler {
         best_id
     }
 
+    /// Accounts elapsed runtime and updates the running thread's scheduling state.
     fn account_current(&self, cpu: &mut CpuState, now_ns: u64) {
         let Some(current_ptr) = cpu.current_thread() else {
             return;
@@ -1062,21 +1170,28 @@ impl Scheduler {
         let stat_ticks = cpu.advance_statclock(now_ns);
         cpu.advance_timeshare_epoch(stat_ticks);
 
-        let current = thread_mut(current_ptr);
+        let current = thread_ref(&current_ptr);
+        let scheduling = &current.scheduling;
+        let state = current.observed_state();
         let elapsed_ns = now_ns.saturating_sub(current.last_run_ns());
 
-        if !current.is_idle() && current.state != ThreadState::Exited {
+        if !current.is_idle() && state != ThreadState::Exited {
             current.set_last_run_ns(now_ns);
-            current.slice_ns = current.slice_ns.saturating_add(elapsed_ns);
+            scheduling
+                .slice_ns
+                .set(scheduling.slice_ns.get().saturating_add(elapsed_ns));
 
             if current.class == ThreadClass::Timeshare {
                 self.pctcpu_update(current, now_ns, true);
 
                 if stat_ticks != 0 {
-                    current.runtime_ns = current
-                        .runtime_ns
-                        .saturating_add(stat_ticks.saturating_mul(SCHED_STAT_INTERVAL_NS));
-                    if current.state == ThreadState::Running {
+                    scheduling.runtime_ns.set(
+                        scheduling
+                            .runtime_ns
+                            .get()
+                            .saturating_add(stat_ticks.saturating_mul(SCHED_STAT_INTERVAL_NS)),
+                    );
+                    if state == ThreadState::Running {
                         self.interact_update(current);
                         self.priority_update(current);
                     }
@@ -1084,7 +1199,7 @@ impl Scheduler {
             }
         }
 
-        if current.state != ThreadState::Running {
+        if state != ThreadState::Running {
             return;
         }
 
@@ -1095,18 +1210,18 @@ impl Scheduler {
             return;
         }
 
-        if current.slice_ns >= cpu.quantum_for(current, &self.config) {
-            current.slice_ns = 0;
+        if scheduling.slice_ns.get() >= cpu.quantum_for(current, &self.config) {
+            scheduling.slice_ns.set(0);
             if !cpu.runq.has_runnable() {
-                current.flags.remove(ThreadFlags::SLICEEND);
+                scheduling.slice_ended.set(false);
                 return;
             }
-            current.flags.insert(ThreadFlags::SLICEEND);
+            scheduling.slice_ended.set(true);
             if current.class == ThreadClass::Ithread {
-                let demoted = current.base_priority.saturating_add(1);
+                let demoted = scheduling.base_priority.get().saturating_add(1);
                 if demoted < MAX_ITHD {
-                    current.base_priority = demoted;
-                    current.refresh_priority();
+                    scheduling.base_priority.set(demoted);
+                    scheduling.refresh_priority(current);
                 }
             }
             cpu.need_resched = true;
@@ -1114,7 +1229,7 @@ impl Scheduler {
         }
 
         if let Some(best) = cpu.best_runnable()
-            && should_preempt(thread_ref(best).priority, current.priority, false)
+            && should_preempt(thread_ref(&best).priority(), current.priority(), false)
         {
             cpu.need_resched = true;
         }
@@ -1122,12 +1237,16 @@ impl Scheduler {
 
     /// Computes the next local timer deadline from already-locked CPU state.
     fn deadline_for(&self, cpu: &CpuState, now_ns: u64) -> u64 {
+        if cpu.affinity_pending {
+            return now_ns.max(1);
+        }
         let Some(current_ptr) = cpu.current_thread() else {
             return 0;
         };
-        let current = thread_ref(current_ptr);
+        let current = thread_ref(&current_ptr);
 
-        if cpu.need_resched || current.state != ThreadState::Running || current.is_idle() {
+        if cpu.need_resched || current.observed_state() != ThreadState::Running || current.is_idle()
+        {
             return 0;
         }
 
@@ -1140,7 +1259,7 @@ impl Scheduler {
         clock::scheduler_deadline(
             now_ns,
             current.last_run_ns(),
-            current.slice_ns,
+            current.scheduling.slice_ns.get(),
             quantum_ns,
             statclock_deadline,
         )
@@ -1151,6 +1270,7 @@ impl Scheduler {
         self.deadline_for(&cpu, now_ns)
     }
 
+    /// Accounts for the trap and selects the frame to resume on this CPU.
     fn trap_return(&self, cpu_id: usize, frame: &mut TrapFrame) -> *mut TrapFrame {
         let mut _reap = None;
         smp::drain_ipi_queue();
@@ -1161,6 +1281,13 @@ impl Scheduler {
         // every trap, so extra round trips are expensive.
         let (resume_frame, deadline_ns, try_switch_steal, try_idle_pull) = {
             let mut cpu = self.cpu(cpu_id).lock();
+            if cpu.affinity_pending {
+                // The previous switch has committed by the time this trap runs.
+                cpu.unwinding = None;
+                drop(cpu);
+                self.relocate_affinity(cpu_id);
+                cpu = self.cpu(cpu_id).lock();
+            }
             if let Some(thread) = cpu.deferred_exit.take() {
                 _reap = Some(cpu.exited.push(thread));
             }
@@ -1169,26 +1296,25 @@ impl Scheduler {
                 cpu.unwinding = None;
                 return frame;
             };
-            {
-                let current = thread_mut(current_ptr);
-                debug_assert!(
-                    current.has_valid_stack_canary(),
-                    "sched: thread {} stack canary corrupted on cpu{}",
-                    current.id,
-                    cpu_id,
-                );
-                current.frame = frame;
-            }
+            let current = thread_ref(&current_ptr);
+            debug_assert!(
+                current.has_valid_stack_canary(),
+                "sched: thread {} stack canary corrupted on cpu{}",
+                current.id,
+                cpu_id,
+            );
+            current.set_frame(frame);
             self.account_current(&mut cpu, now_ns);
-            let current = thread_mut(current_ptr);
 
-            let should_switch = current.state != ThreadState::Running
+            let state = current.observed_state();
+            let should_switch = state != ThreadState::Running
                 || cpu.need_resched
+                || (!current.allows_cpu(cpu_id) && current.can_migrate())
                 || (current.is_idle() && cpu.runq.has_runnable());
             let preempt_disabled = arch::thiscpu().preempt_depth.load(Ordering::Relaxed) != 0;
             if preempt_disabled && should_switch {
                 assert_eq!(
-                    current.state,
+                    state,
                     ThreadState::Running,
                     "sched: blocked with preemption disabled"
                 );
@@ -1206,16 +1332,20 @@ impl Scheduler {
 
                 // Save before publishing the outgoing thread for migration.
                 #[cfg(target_arch = "x86_64")]
-                current.fpu.save();
+                // SAFETY: IRQs are masked and the local outgoing thread is
+                // still protected by its CPU lock.
+                unsafe {
+                    current.save_fpu();
+                }
 
-                if current.state == ThreadState::Running && !current.is_idle() {
-                    let kind = if current.take_slice_end() {
+                if state == ThreadState::Running && !current.is_idle() {
+                    let kind = if current.scheduling.slice_ended.replace(false) {
                         EnqueueKind::Normal
                     } else {
                         EnqueueKind::Preempted
                     };
-                    cpu.enqueue_existing(current, kind);
-                } else if current.state == ThreadState::Blocked {
+                    cpu.enqueue_existing(current_ptr, kind);
+                } else if state == ThreadState::Blocked {
                     cpu.release_thread(current);
                 }
 
@@ -1224,7 +1354,7 @@ impl Scheduler {
                 // same lock instead of dropping it to look elsewhere.
                 if !steal {
                     let next = cpu.take_next_thread(cpu_id, now_ns);
-                    let next_frame = thread_ref(next).frame;
+                    let next_frame = thread_ref(&next).frame();
                     let deadline_ns = self.deadline_for(&cpu, now_ns);
                     drop(cpu);
                     self.activate_current(next);
@@ -1248,7 +1378,7 @@ impl Scheduler {
                 let (next, deadline_ns) = self.pick_next_locked(cpu_id, now_ns);
                 self.activate_current(next);
                 clock::set_scheduler_deadline(deadline_ns);
-                return thread_ref(next).frame;
+                return thread_ref(&next).frame();
             }
             clock::set_scheduler_deadline(deadline_ns);
             return frame;
@@ -1259,7 +1389,7 @@ impl Scheduler {
         }
 
         let (next, deadline_ns) = self.pick_next_locked(cpu_id, now_ns);
-        let next_frame = thread_ref(next).frame;
+        let next_frame = thread_ref(&next).frame();
         self.activate_current(next);
         clock::set_scheduler_deadline(deadline_ns);
         next_frame
@@ -1287,6 +1417,7 @@ impl Scheduler {
         }
     }
 
+    /// Starts the local scheduler and enters its first selected frame.
     fn start_current_cpu(&self) -> ! {
         arch::irqset(false);
         clock::start_cpu();
@@ -1304,10 +1435,11 @@ impl Scheduler {
         // SAFETY: `next` is a live scheduler-owned thread with a validated
         // frame and this path never returns after transferring control.
         unsafe {
-            crate::arch::cpu::start_first_thread(thread_ref(next).frame);
+            crate::arch::cpu::start_first_thread(thread_ref(&next).frame());
         }
     }
 
+    /// Marks the current thread exited and switches away from its stack.
     fn exit_current(&self) -> ! {
         arch::irqset(false);
         let cpu_id = arch::thiscpu().id;
@@ -1322,10 +1454,10 @@ impl Scheduler {
             let current = cpu
                 .current_thread()
                 .expect("sched: no current thread to exit");
-            let current_thread = thread_mut(current);
+            let current_thread = thread_ref(&current);
             assert!(!current_thread.is_idle(), "sched: idle thread exited");
 
-            current_thread.mark_exited();
+            current_thread.publish_state(ThreadState::Exited);
             cpu.release_thread(current_thread);
             assert!(
                 cpu.deferred_exit.replace(current).is_none(),
@@ -1344,7 +1476,7 @@ impl Scheduler {
         // SAFETY: `next` is a live scheduler-owned thread with a validated
         // frame and this path never returns after transferring control.
         unsafe {
-            crate::arch::cpu::start_first_thread(thread_ref(next).frame);
+            crate::arch::cpu::start_first_thread(thread_ref(&next).frame());
         }
     }
 
@@ -1356,6 +1488,7 @@ impl Scheduler {
         (next, deadline_ns)
     }
 
+    /// Commits to a park sequence while holding the owning CPU lock.
     fn park_current(&self, thread: *mut Thread, seq: u64) {
         let thread_ptr = NonNull::new(thread).expect("sched: park received null thread");
         // Selecting the run queue and marking its current thread blocked
@@ -1371,16 +1504,20 @@ impl Scheduler {
                 current,
                 thread_ptr,
                 "sched: thread {} attempted to park on cpu{} while current thread is {}",
-                thread_ref(thread_ptr).id,
+                thread_ref(&thread_ptr).id,
                 cpu_id,
-                thread_ref(current).id,
+                thread_ref(&current).id,
             );
 
-            let current_thread = thread_mut(thread_ptr);
+            let current_thread = thread_ref(&thread_ptr);
             assert!(!current_thread.is_idle(), "sched: idle thread cannot sleep");
 
             if current_thread.mark_parked(seq) {
-                current_thread.mark_blocked(clock::monotonic_ns());
+                current_thread
+                    .scheduling
+                    .sleep_start_ns
+                    .set(clock::monotonic_ns());
+                current_thread.publish_state(ThreadState::Blocked);
                 cpu.need_resched = true;
                 true
             } else {
@@ -1405,11 +1542,12 @@ impl Scheduler {
         // `arch::reschedule()` should trap immediately and switch this blocked
         // thread off-CPU instead of burning the full sleep interval.
         arch::reschedule();
-        while thread_ref(thread_ptr).observed_state() != ThreadState::Running {
+        while thread_ref(&thread_ptr).observed_state() != ThreadState::Running {
             core::hint::spin_loop();
         }
     }
 
+    /// Requests a reschedule or deadline refresh after releasing scheduler locks.
     fn kick_cpu(&self, cpu_id: usize, current_cpu: Option<usize>, kind: CpuKick) {
         if current_cpu == Some(cpu_id) {
             if smp::in_interrupt_context() {
@@ -1430,7 +1568,7 @@ impl Scheduler {
         }
 
         // A remote deadline refresh only needs the target to re-arm its local
-        // timer; forcing a full reschedule would preempt the running thread
+        // timer. A full reschedule would preempt the running thread
         // for no reason.
         let callback = match kind {
             CpuKick::Resched => request_reschedule_ipi as fn(),
@@ -1439,176 +1577,100 @@ impl Scheduler {
         let _ = smp::send_ipi(callback, smp::IpiTarget::Single(cpu_id));
     }
 
+    /// Consumes a matching wake and requeues a thread that had already parked.
     fn wake_thread(&self, thread: *mut Thread, seq: u64) -> bool {
-        let thread_ptr = NonNull::new(thread).expect("sched: wake received null thread");
-        // SAFETY: wake handles only scheduler-owned thread allocations, which
-        // remain live until the reaper sees the exited state.
-        let wake = unsafe { thread_ptr.as_ref().wake(seq) };
-        match wake {
+        let pointer = NonNull::new(thread).expect("sched: wake received null thread");
+        // The scheduler keeps the waking thread live until its park is consumed.
+        let thread = thread_ref(&pointer);
+        match thread.wake(seq) {
             WakeResult::Stale => return false,
             WakeResult::Pending => return true,
             WakeResult::Parked => {}
         }
 
         let now_ns = clock::monotonic_ns();
-        let wake_cpu = arch::thiscpu_opt().map(|cpu| cpu.id);
-        // SAFETY: the scheduler owns the live thread record throughout wake.
-        let owner_cpu = unsafe { thread_ptr.as_ref().cpu() };
-        // SAFETY: same live scheduler-owned thread invariant as above.
-        let target_cpu = self.wake_target_cpu(unsafe { thread_ptr.as_ref() }, wake_cpu, now_ns);
+        let waker = arch::thiscpu_opt().map(|cpu| cpu.id);
+        let owner_cpu = thread.cpu();
+        let target_cpu = self.wake_target_cpu(thread, waker, now_ns);
 
-        if owner_cpu == target_cpu {
-            let kick_local = {
-                let mut cpu = self.cpu(target_cpu).lock();
-                let thread = thread_mut(thread_ptr);
-                // `current` still names the outgoing thread while trap return
-                // drops this lock to steal work. Once `unwinding` is set, a
-                // wake must enqueue that thread; treating it as still running
-                // would let the switch complete to idle and lose the wakeup.
-                let waking_current =
-                    cpu.current_thread() == Some(thread_ptr) && cpu.unwinding != Some(thread_ptr);
-                let had_runnable = cpu.runq.has_runnable();
-                assert_eq!(
-                    thread.state,
-                    ThreadState::Blocked,
-                    "sched: attempted to wake a non-blocked thread"
-                );
-                if thread.is_runq_linked() {
-                    cpu.dequeue_thread(thread_ptr);
-                }
-                let latency_sensitive = self.finish_wakeup(thread, now_ns);
-                if waking_current {
-                    thread.mark_running(target_cpu, now_ns);
-                    cpu.need_resched = false;
-                    let should_kick = cpu
-                        .best_runnable()
-                        .map(|best| {
-                            cpu.consider_preemption(
-                                thread_ref(best).priority,
-                                wake_cpu != Some(target_cpu),
-                            )
-                        })
-                        .unwrap_or(false);
-                    if should_kick {
-                        Some((target_cpu, CpuKick::Resched))
-                    } else if wake_cpu != Some(target_cpu) {
-                        // A remote wake may need to break the owner CPU out of
-                        // a short `wfi` in `park_current`.
-                        Some((target_cpu, CpuKick::Resched))
-                    } else if cpu.needs_deadline_refresh(had_runnable) {
-                        Some((target_cpu, CpuKick::Deadline))
-                    } else {
-                        None
-                    }
-                } else {
-                    cpu.adopt_thread(thread, EnqueueKind::Normal);
-                    let should_kick = cpu.consider_wakeup_preemption(
-                        thread,
-                        latency_sensitive,
-                        wake_cpu != Some(target_cpu),
-                    );
-                    if should_kick {
-                        Some((target_cpu, CpuKick::Resched))
-                    } else if cpu.needs_deadline_refresh(had_runnable) {
-                        Some((target_cpu, CpuKick::Deadline))
-                    } else {
-                        None
-                    }
-                }
-            };
-
-            if let Some((kick_cpu, kind)) = kick_local {
-                self.kick_cpu(kick_cpu, wake_cpu, kind);
-            }
-            return true;
-        }
-
-        let current_cpu = wake_cpu;
-        let mut kick = None;
-        self.with_cpu_pair(owner_cpu, target_cpu, |owner, target| {
-            let thread = thread_mut(thread_ptr);
-            let had_runnable = target.runq.has_runnable();
-            assert_eq!(
-                thread.state,
-                ThreadState::Blocked,
-                "sched: attempted to wake a non-blocked thread"
-            );
-            if thread.is_runq_linked() {
-                owner.dequeue_thread(thread_ptr);
-            }
-
-            // A blocked thread can still be the owner's current thread in the
-            // small `park_current -> int` handoff window. Keep that wake local
-            // so we never run the same kernel stack on two CPUs at once.
-            if owner.current_thread() == Some(thread_ptr) && owner.unwinding != Some(thread_ptr) {
-                let _ = self.finish_wakeup(thread, now_ns);
-                thread.mark_running(owner_cpu, now_ns);
-                owner.need_resched = false;
-                let should_kick = owner
-                    .best_runnable()
-                    .map(|best| {
-                        owner.consider_preemption(
-                            thread_ref(best).priority,
-                            current_cpu != Some(owner_cpu),
-                        )
-                    })
-                    .unwrap_or(false);
-                kick = if should_kick || current_cpu != Some(owner_cpu) {
-                    Some((owner_cpu, CpuKick::Resched))
-                } else if owner.needs_deadline_refresh(false) {
-                    Some((owner_cpu, CpuKick::Deadline))
-                } else {
-                    None
-                };
-                return;
-            }
-
-            // `take_next_thread` publishes the replacement in `current`
-            // before the owner CPU has switched RSP away from the outgoing
-            // thread's kernel stack. A remote wake of that exact thread must
-            // remain on the owner CPU or two CPUs can execute the same stack.
-            if owner.unwinding == Some(thread_ptr) {
-                let had_owner_runnable = owner.runq.has_runnable();
-                let latency_sensitive = self.finish_wakeup(thread, now_ns);
-                owner.adopt_thread(thread, EnqueueKind::Normal);
-                let should_kick = owner.consider_wakeup_preemption(
-                    thread,
-                    latency_sensitive,
-                    current_cpu != Some(owner_cpu),
-                );
-                kick = if should_kick || current_cpu != Some(owner_cpu) {
-                    Some((owner_cpu, CpuKick::Resched))
-                } else if owner.needs_deadline_refresh(had_owner_runnable) {
-                    Some((owner_cpu, CpuKick::Deadline))
-                } else {
-                    None
-                };
-                return;
-            }
-
-            let latency_sensitive = self.finish_wakeup(thread, now_ns);
-            thread.set_cpu(target_cpu);
-            target.adopt_thread(thread, EnqueueKind::Normal);
-            let should_kick = target.consider_wakeup_preemption(
-                thread,
-                latency_sensitive,
-                current_cpu != Some(target_cpu),
-            );
-            kick = if should_kick {
-                Some((target_cpu, CpuKick::Resched))
-            } else if target.needs_deadline_refresh(had_runnable) {
-                Some((target_cpu, CpuKick::Deadline))
-            } else {
-                None
-            };
-        });
-
-        if let Some((kick_cpu, kind)) = kick {
-            self.kick_cpu(kick_cpu, current_cpu, kind);
+        let kick = if owner_cpu == target_cpu {
+            self.place_woken(
+                &mut self.cpu(owner_cpu).lock(),
+                None,
+                pointer,
+                now_ns,
+                waker,
+            )
+        } else {
+            self.with_cpu_pair(owner_cpu, target_cpu, |owner, target| {
+                self.place_woken(owner, Some(target), pointer, now_ns, waker)
+            })
+        };
+        if let Some((cpu, kind)) = kick {
+            self.kick_cpu(cpu, waker, kind);
         }
         true
     }
 
+    /// Places a reawakened thread while holding its owner and candidate CPU locks.
+    fn place_woken(
+        &self,
+        owner: &mut CpuState,
+        target: Option<&mut CpuState>,
+        pointer: ThreadPtr,
+        now_ns: u64,
+        waker: Option<usize>,
+    ) -> Option<(usize, CpuKick)> {
+        let thread = thread_ref(&pointer);
+        assert_eq!(
+            thread.observed_state(),
+            ThreadState::Blocked,
+            "sched: attempted to wake a non-blocked thread"
+        );
+        let had_owner_runnable = owner.runq.has_runnable();
+        if thread.is_runq_linked() {
+            owner.dequeue_thread(pointer);
+        }
+        let latency_sensitive = self.finish_wakeup(thread, now_ns);
+        let attempted_migration = target.is_some();
+
+        // A thread can be marked blocked before it switches off its stack.
+        // If the switch has not begun, restore it as the owner's current task.
+        if owner.current_thread() == Some(pointer) && owner.unwinding != Some(pointer) {
+            let remote = waker != Some(owner.id);
+            thread.mark_running(owner.id, now_ns);
+            owner.need_resched = false;
+            let preempt = owner.best_runnable().is_some_and(|best| {
+                owner.consider_preemption(thread_ref(&best).priority(), remote)
+            });
+            // A remote wake may need to break the owner out of park_current.
+            let reschedule = preempt || remote || (!attempted_migration && owner.affinity_pending);
+            return owner.wake_kick(reschedule, !attempted_migration && had_owner_runnable);
+        }
+
+        // A thread in the outgoing stack handoff must stay on its owner.
+        // Recheck affinity under both locks in case it changed during wakeup.
+        let target =
+            target.filter(|cpu| owner.unwinding != Some(pointer) && thread.allows_cpu(cpu.id));
+        let moved = target.is_some();
+        let cpu = target.unwrap_or(owner);
+        let had_runnable = if attempted_migration {
+            cpu.runq.has_runnable()
+        } else {
+            had_owner_runnable
+        };
+        let remote = waker != Some(cpu.id);
+        if moved {
+            thread.set_cpu(cpu.id);
+        }
+        cpu.adopt_thread(pointer, EnqueueKind::Normal);
+        let preempt = cpu.consider_wakeup_preemption(thread, latency_sensitive, remote);
+        let reschedule =
+            preempt || (!moved && (cpu.affinity_pending || (attempted_migration && remote)));
+        cpu.wake_kick(reschedule, had_runnable)
+    }
+
+    /// Steals work into an idle CPU if it is still available under both locks.
     fn try_idle_pull(&self, dst_cpu: usize) -> bool {
         if self.cpu_count == 1 {
             return false;
@@ -1627,6 +1689,7 @@ impl Scheduler {
             .unwrap_or(false)
     }
 
+    /// Looks for remote work when a switching CPU has no local replacement.
     fn try_switch_steal(&self, dst_cpu: usize) -> bool {
         if self.cpu_count == 1 {
             return false;
@@ -1645,6 +1708,7 @@ impl Scheduler {
             .unwrap_or(false)
     }
 
+    /// Finds the busiest online CPU that meets the source load threshold.
     fn pick_steal_source(&self, dst_cpu: usize, min_load: usize) -> Option<usize> {
         let mut source_cpu = None;
         let mut source_load = min_load.saturating_sub(1);
@@ -1670,12 +1734,63 @@ impl Scheduler {
         source_cpu
     }
 
+    /// Moves runnable threads whose masks exclude their owning CPU.
+    fn relocate_affinity(&self, src_cpu: usize) {
+        for _ in 0..AFFINITY_MIGRATION_BUDGET {
+            let dst_cpu = {
+                let mut src = self.cpu(src_cpu).lock();
+                let Some(candidate) = src.affinity_candidate(None) else {
+                    src.affinity_pending = false;
+                    return;
+                };
+                let thread = thread_ref(&candidate);
+                (0..self.cpu_count)
+                    .filter(|&id| self.summary(id).is_online() && thread.allows_cpu(id))
+                    .min_by_key(|&id| self.summary(id).load())
+                    .expect("sched: affinity mask lost all online CPUs")
+            };
+
+            // Resolve the candidate again with both CPUs locked. The mask or
+            // run queue could have changed while acquiring the destination.
+            let kick = self.with_cpu_pair(src_cpu, dst_cpu, |src, dst| {
+                let candidate = src.affinity_candidate(Some(dst_cpu))?;
+                Self::move_queued(src, dst, candidate, true)
+            });
+            if let Some(kind) = kick {
+                self.kick_cpu(dst_cpu, Some(src_cpu), kind);
+            }
+        }
+        // Leave the pending flag set so the local timer retries after the trap.
+    }
+
+    /// Transfers a ready thread and its load accounting with both CPU locks held.
+    fn move_queued(
+        src: &mut CpuState,
+        dst: &mut CpuState,
+        candidate: ThreadPtr,
+        remote: bool,
+    ) -> Option<CpuKick> {
+        let thread = thread_ref(&candidate);
+        let had_runnable = dst.runq.has_runnable();
+        src.dequeue_thread(candidate);
+        src.release_thread(thread);
+        thread.set_cpu(dst.id);
+        dst.adopt_thread(candidate, EnqueueKind::Normal);
+        if dst.consider_preemption(thread.priority(), remote) {
+            Some(CpuKick::Resched)
+        } else if dst.needs_deadline_refresh(had_runnable) {
+            Some(CpuKick::Deadline)
+        } else {
+            None
+        }
+    }
+
+    /// Moves a queued, migratable thread while both CPU locks are held.
     fn transfer_candidate(&self, src_cpu: usize, dst_cpu: usize, require_idle_dst: bool) -> bool {
         let current_cpu = arch::thiscpu_opt().map(|cpu| cpu.id);
         let mut kick = None;
 
         let moved = self.with_cpu_pair(src_cpu, dst_cpu, |src, dst| {
-            let had_runnable = dst.runq.has_runnable();
             if !src.online || !dst.online || src.load <= dst.load + 1 {
                 return false;
             }
@@ -1683,34 +1798,21 @@ impl Scheduler {
                 return false;
             }
 
-            let Some(candidate) = src.steal_candidate() else {
+            let Some(candidate) = src.steal_candidate(dst_cpu) else {
                 return false;
             };
 
-            src.dequeue_thread(candidate);
-            src.release_thread(thread_ref(candidate));
-
-            let thread = thread_mut(candidate);
-            thread.set_cpu(dst_cpu);
-            dst.adopt_thread(thread, EnqueueKind::Normal);
-            let should_kick =
-                dst.consider_preemption(thread.priority, current_cpu != Some(dst_cpu));
-            kick = if should_kick {
-                Some((dst_cpu, CpuKick::Resched))
-            } else if dst.needs_deadline_refresh(had_runnable) {
-                Some((dst_cpu, CpuKick::Deadline))
-            } else {
-                None
-            };
+            kick = Self::move_queued(src, dst, candidate, current_cpu != Some(dst_cpu));
             true
         });
 
-        if moved && let Some((kick_cpu, kind)) = kick {
-            self.kick_cpu(kick_cpu, current_cpu, kind);
+        if let Some(kind) = kick {
+            self.kick_cpu(dst_cpu, current_cpu, kind);
         }
         moved
     }
 
+    /// Moves one runnable thread when the busiest and idlest CPUs are imbalanced.
     fn rebalance_once(&self) -> bool {
         if self.cpu_count == 1 {
             return false;
@@ -1748,14 +1850,18 @@ impl Scheduler {
         self.transfer_candidate(src_cpu, dst_cpu, false)
     }
 
-    fn finish_wakeup(&self, thread: &mut Thread, now_ns: u64) -> bool {
-        thread.slice_ns = 0;
-        thread.flags.remove(ThreadFlags::SLICEEND);
-        let sleep_start_ns = core::mem::replace(&mut thread.sleep_start_ns, 0);
+    /// Closes the sleep interval and refreshes the thread's scheduling priority.
+    fn finish_wakeup(&self, thread: &Thread, now_ns: u64) -> bool {
+        let scheduling = &thread.scheduling;
+        scheduling.slice_ns.set(0);
+        scheduling.slice_ended.set(false);
+        let sleep_start_ns = scheduling.sleep_start_ns.replace(0);
 
         if thread.class == ThreadClass::Ithread {
-            thread.base_priority = thread.ithread_base_priority;
-            thread.refresh_priority();
+            scheduling
+                .base_priority
+                .set(scheduling.ithread_base_priority);
+            scheduling.refresh_priority(thread);
             return false;
         }
         if thread.class != ThreadClass::Timeshare {
@@ -1767,21 +1873,24 @@ impl Scheduler {
         }
         let slept_ns = now_ns.saturating_sub(sleep_start_ns);
         if slept_ns >= SCHED_SLEEP_TICK_NS {
-            thread.slptime_ns = thread.slptime_ns.saturating_add(slept_ns);
+            scheduling
+                .slptime_ns
+                .set(scheduling.slptime_ns.get().saturating_add(slept_ns));
             self.interact_update(thread);
             self.pctcpu_update(thread, now_ns, false);
             self.priority_update(thread);
         }
-        slept_ns >= SCHED_SLEEP_TICK_NS && thread.priority <= MAX_INTERACT
+        slept_ns >= SCHED_SLEEP_TICK_NS && thread.priority() <= MAX_INTERACT
     }
 
-    fn activate_current(&self, thread: ThreadPtr) {
-        let thread = thread_ref(thread);
+    /// Publishes the selected thread and installs its architecture context.
+    fn activate_current(&self, pointer: ThreadPtr) {
+        let thread = thread_ref(&pointer);
         assert!(
             thread.has_valid_frame_ptr(),
             "sched: thread {} has invalid frame pointer {:p}",
             thread.id,
-            thread.frame
+            thread.frame()
         );
         assert!(
             thread.has_valid_stack_canary(),
@@ -1797,7 +1906,7 @@ impl Scheduler {
         cpu.user_stack = 0;
         cpu.current_thread = thread.id;
         cpu.current_thread_pointer
-            .store(core::ptr::from_ref(thread) as usize, Ordering::Release);
+            .store(pointer.as_ptr() as usize, Ordering::Release);
         crate::arch::cpu::set_kernel_stack(thread.stack_top.as_u64());
         if thread.is_idle() {
             // A tickless idle CPU must not retain a user root indefinitely.
@@ -1810,9 +1919,9 @@ impl Scheduler {
         // SAFETY: the frame belongs to `thread`, was validated above, and is
         // exclusively prepared on the local scheduler path.
         unsafe {
-            crate::arch::cpu::prepare_thread_frame(thread.frame, thread.thread_pointer());
+            crate::arch::cpu::prepare_thread_frame(thread.frame(), thread.thread_pointer());
             #[cfg(target_arch = "x86_64")]
-            thread.fpu.restore();
+            thread.restore_fpu();
         }
     }
 
@@ -1823,33 +1932,37 @@ impl Scheduler {
     /// thread that has run at least as long as it slept can never score below
     /// the threshold, so the exact value is not worth computing. Since both
     /// constants are fixed here, that makes the remaining branches
-    /// unreachable today; they are kept so the threshold stays tunable.
+    /// unreachable today. They keep the threshold tunable.
     fn interact_score(&self, thread: &Thread) -> u64 {
         let half = u64::from(SCHED_INTERACT_HALF);
+        let runtime = thread.scheduling.runtime_ns.get();
+        let sleep = thread.scheduling.slptime_ns.get();
 
-        if SCHED_INTERACT_THRESH <= SCHED_INTERACT_HALF && thread.runtime_ns >= thread.slptime_ns {
+        if SCHED_INTERACT_THRESH <= SCHED_INTERACT_HALF && runtime >= sleep {
             return half;
         }
 
-        if thread.runtime_ns > thread.slptime_ns {
-            let div = (thread.runtime_ns / half).max(1);
-            return half + half.saturating_sub(thread.slptime_ns / div);
+        if runtime > sleep {
+            let div = (runtime / half).max(1);
+            return half + half.saturating_sub(sleep / div);
         }
 
-        if thread.slptime_ns > thread.runtime_ns {
-            let div = (thread.slptime_ns / half).max(1);
-            return thread.runtime_ns / div;
+        if sleep > runtime {
+            let div = (sleep / half).max(1);
+            return runtime / div;
         }
 
-        if thread.runtime_ns != 0 { half } else { 0 }
+        if runtime != 0 { half } else { 0 }
     }
 
-    fn priority_update(&self, thread: &mut Thread) {
+    /// Combines interactivity, usage, and nice values into a timeshare base priority.
+    fn priority_update(&self, thread: &Thread) {
         if thread.class != ThreadClass::Timeshare {
             return;
         }
 
         let nice = thread.nice();
+        let scheduling = &thread.scheduling;
         let score = (self.interact_score(thread) as i64 + i64::from(nice)).max(0) as u64;
         let priority = if score < u64::from(SCHED_INTERACT_THRESH) {
             MIN_INTERACT
@@ -1858,7 +1971,8 @@ impl Scheduler {
         } else {
             let len = window_length_ns(thread);
             let cpu_pri_off =
-                ((((SCHED_PRI_CPU_RANGE - 1) as u64 * thread.cpu_estimate) + len / 2) / len
+                ((((SCHED_PRI_CPU_RANGE - 1) as u64 * scheduling.cpu_estimate.get()) + len / 2)
+                    / len
                     + (1u64 << SCHED_TICK_SHIFT) / 2)
                     >> SCHED_TICK_SHIFT;
             let nice_off = (((i32::from(nice) - PRIO_MIN) as u32) * 5) / 4;
@@ -1866,75 +1980,90 @@ impl Scheduler {
                 .min(MAX_BATCH as u32) as u8
         };
 
-        thread.user_priority = priority;
-        thread.base_priority = priority;
-        thread.refresh_priority();
+        scheduling.base_priority.set(priority);
+        scheduling.refresh_priority(thread);
     }
 
-    fn interact_update(&self, thread: &mut Thread) {
-        let total = thread.runtime_ns.saturating_add(thread.slptime_ns);
+    /// Decays accumulated sleep and runtime for the interactivity score.
+    fn interact_update(&self, thread: &Thread) {
+        let scheduling = &thread.scheduling;
+        let runtime = scheduling.runtime_ns.get();
+        let sleep = scheduling.slptime_ns.get();
+        let total = runtime.saturating_add(sleep);
         if total < SCHED_SLP_RUN_MAX_NS {
             return;
         }
 
         if total > SCHED_SLP_RUN_MAX_NS * 2 {
-            if thread.runtime_ns > thread.slptime_ns {
-                thread.runtime_ns = SCHED_SLP_RUN_MAX_NS;
-                thread.slptime_ns = 1;
+            if runtime > sleep {
+                scheduling.runtime_ns.set(SCHED_SLP_RUN_MAX_NS);
+                scheduling.slptime_ns.set(1);
             } else {
-                thread.slptime_ns = SCHED_SLP_RUN_MAX_NS;
-                thread.runtime_ns = 1;
+                scheduling.slptime_ns.set(SCHED_SLP_RUN_MAX_NS);
+                scheduling.runtime_ns.set(1);
             }
             return;
         }
 
         if total > (SCHED_SLP_RUN_MAX_NS / 5) * 6 {
-            thread.runtime_ns /= 2;
-            thread.slptime_ns /= 2;
+            scheduling.runtime_ns.set(runtime / 2);
+            scheduling.slptime_ns.set(sleep / 2);
             return;
         }
 
-        thread.runtime_ns = (thread.runtime_ns / 5) * 4;
-        thread.slptime_ns = (thread.slptime_ns / 5) * 4;
+        scheduling.runtime_ns.set((runtime / 5) * 4);
+        scheduling.slptime_ns.set((sleep / 5) * 4);
     }
 
-    fn pctcpu_update(&self, thread: &mut Thread, now_ns: u64, running: bool) {
+    /// Updates the decayed CPU usage estimate for a running or sleeping interval.
+    fn pctcpu_update(&self, thread: &Thread, now_ns: u64, running: bool) {
+        let scheduling = &thread.scheduling;
         let t_max = SCHED_CPU_DECAY_WINDOW_NS;
         let t_tgt = (t_max * SCHED_CPU_DECAY_NUMER) / SCHED_CPU_DECAY_DENOM;
-        let elapsed_ns = now_ns.saturating_sub(thread.cpu_last_update_ns);
+        let elapsed_ns = now_ns.saturating_sub(scheduling.cpu_last_update_ns.get());
 
         if elapsed_ns >= t_tgt {
-            thread.cpu_estimate = if running {
+            scheduling.cpu_estimate.set(if running {
                 t_tgt.saturating_mul(1u64 << SCHED_TICK_SHIFT)
             } else {
                 0
-            };
-            thread.cpu_window_start_ns = now_ns.saturating_sub(t_tgt);
-            thread.cpu_last_update_ns = now_ns;
+            });
+            scheduling
+                .cpu_window_start_ns
+                .set(now_ns.saturating_sub(t_tgt));
+            scheduling.cpu_last_update_ns.set(now_ns);
             return;
         }
 
-        if now_ns.saturating_sub(thread.cpu_window_start_ns) >= t_max {
+        if now_ns.saturating_sub(scheduling.cpu_window_start_ns.get()) >= t_max {
             // Scale the estimate into the new window with a single widened
             // multiply so the running total does not lose a division's worth
             // of precision every time the window slides.
             let len = u128::from(window_length_ns(thread));
-            let scaled = (u128::from(thread.cpu_estimate)
+            let scaled = (u128::from(scheduling.cpu_estimate.get())
                 * u128::from(t_tgt.saturating_sub(elapsed_ns)))
                 / len;
-            thread.cpu_estimate = scaled.min(u128::from(u64::MAX)) as u64;
-            thread.cpu_window_start_ns = now_ns.saturating_sub(t_tgt);
+            scheduling
+                .cpu_estimate
+                .set(scaled.min(u128::from(u64::MAX)) as u64);
+            scheduling
+                .cpu_window_start_ns
+                .set(now_ns.saturating_sub(t_tgt));
         }
 
         if running {
-            thread.cpu_estimate = thread
-                .cpu_estimate
-                .saturating_add(elapsed_ns.saturating_mul(1u64 << SCHED_TICK_SHIFT));
+            scheduling.cpu_estimate.set(
+                scheduling
+                    .cpu_estimate
+                    .get()
+                    .saturating_add(elapsed_ns.saturating_mul(1u64 << SCHED_TICK_SHIFT)),
+            );
         }
 
-        thread.cpu_last_update_ns = now_ns;
+        scheduling.cpu_last_update_ns.set(now_ns);
     }
 
+    /// Removes exited records from the registry before reclaiming them.
     fn reap_exited(&self, cpu_id: usize) {
         loop {
             let exited = {
@@ -1945,10 +2074,10 @@ impl Scheduler {
                 return;
             };
 
-            if let Some(root) = thread_ref(thread).address_space_root()
+            if let Some(root) = thread_ref(&thread).address_space_root()
                 && crate::mem::address_space_root_active(root)
             {
-                let space = thread_ref(thread)
+                let space = thread_ref(&thread)
                     .take_address_space()
                     .expect("sched: exited user thread lost its address space");
                 self.retired_address_spaces.lock().push((root, space));
@@ -1962,6 +2091,7 @@ impl Scheduler {
         }
     }
 
+    /// Releases retired address spaces and drains the per-CPU reaper lists.
     fn reap_all_exited(&self) {
         let mut retired = self.retired_address_spaces.lock();
         let mut index = 0;
@@ -1980,6 +2110,7 @@ impl Scheduler {
         super::thread::reap_thread_lifetimes();
     }
 
+    /// Makes an exited thread reclaimable after the context switch.
     fn publish_deferred_exit(&self) {
         let _preempt = smp::disable_preemption();
         let cpu_id = arch::thiscpu().id;
@@ -1997,7 +2128,7 @@ impl Scheduler {
     /// priority only needs the owning CPU's lock to move the thread between
     /// run-queue buckets.
     fn apply_nice(&self, thread: ThreadPtr, nice: i8) {
-        thread_ref(thread).set_nice(nice);
+        thread_ref(&thread).set_nice(nice);
         self.reprioritize(thread, |scheduler, thread| {
             scheduler.priority_update(thread);
         });
@@ -2016,63 +2147,70 @@ impl Scheduler {
         let Some(current_ptr) = cpu.current_thread() else {
             return;
         };
-        let current = thread_mut(current_ptr);
+        let current = thread_ref(&current_ptr);
         if current.is_idle() {
             return;
         }
-        current.slice_ns = 0;
-        current.flags.insert(ThreadFlags::SLICEEND);
+        current.scheduling.slice_ns.set(0);
+        current.scheduling.slice_ended.set(true);
         cpu.need_resched = true;
     }
 
     /// Sets or clears the priority lent to `thread` by blocked lock waiters.
     fn adjust_boost(&self, thread: ThreadPtr, boost: Option<u8>) {
         self.reprioritize(thread, |_, thread| {
+            let scheduling = &thread.scheduling;
             match boost {
                 Some(priority) => {
-                    thread.boost_count = thread.boost_count.saturating_add(1);
-                    thread.lent_priority = thread.lent_priority.min(priority);
+                    scheduling
+                        .boost_count
+                        .set(scheduling.boost_count.get().saturating_add(1));
+                    scheduling
+                        .lent_priority
+                        .set(scheduling.lent_priority.get().min(priority));
                 }
                 None => {
-                    thread.boost_count = thread.boost_count.saturating_sub(1);
-                    if thread.boost_count == 0 {
-                        thread.lent_priority = u8::MAX;
+                    scheduling
+                        .boost_count
+                        .set(scheduling.boost_count.get().saturating_sub(1));
+                    if scheduling.boost_count.get() == 0 {
+                        scheduling.lent_priority.set(u8::MAX);
                     }
                 }
             }
-            thread.refresh_priority();
+            scheduling.refresh_priority(thread);
         });
     }
 
     /// Recomputes a thread's priority under its owning CPU's lock, moving it
     /// between run-queue buckets when it is queued.
-    fn reprioritize(&self, thread: ThreadPtr, update: impl FnOnce(&Self, &mut Thread)) {
+    fn reprioritize(&self, thread: ThreadPtr, update: impl FnOnce(&Self, &Thread)) {
         let mut cpu = loop {
-            let owner_cpu = thread_ref(thread).cpu();
+            let owner_cpu = thread_ref(&thread).cpu();
             let cpu = self.cpu(owner_cpu).lock();
-            if thread_ref(thread).cpu() == owner_cpu {
+            if thread_ref(&thread).cpu() == owner_cpu {
                 break cpu;
             }
             // A boost/release changes a reference count. Dropping it on a
-            // migration race leaks or loses inheritance; statclock cannot
+            // migration race leaks or loses inheritance. Statclock cannot
             // reconstruct that count.
         };
 
-        let thread_mut = thread_mut(thread);
-        if thread_mut.state == ThreadState::Exited {
+        let record = thread_ref(&thread);
+        if record.observed_state() == ThreadState::Exited {
             return;
         }
 
-        let previous_priority = thread_mut.priority;
-        update(self, thread_mut);
-        if thread_mut.priority == previous_priority {
+        let previous_priority = record.priority();
+        update(self, record);
+        if record.priority() == previous_priority {
             return;
         }
 
-        if !thread_mut.is_runq_linked() {
+        if !record.is_runq_linked() {
             if cpu.current_thread() == Some(thread)
                 && cpu.best_runnable().is_some_and(|next| {
-                    should_preempt(thread_ref(next).priority, thread_mut.priority, false)
+                    should_preempt(thread_ref(&next).priority(), record.priority(), false)
                 })
             {
                 cpu.need_resched = true;
@@ -2081,7 +2219,7 @@ impl Scheduler {
         }
 
         cpu.dequeue_thread(thread);
-        cpu.enqueue_existing(thread_mut, EnqueueKind::Normal);
+        cpu.enqueue_existing(thread, EnqueueKind::Normal);
     }
 }
 
@@ -2100,7 +2238,7 @@ fn unregister_thread(thread: ThreadPtr) {
     let Some(list) = all.as_mut() else {
         return;
     };
-    // SAFETY: the thread is either linked in this list or unlinked; both are
+    // SAFETY: the thread is either linked in this list or unlinked. Both are
     // valid inputs for a cursor created from its own link.
     unsafe {
         if thread.as_ref().all_link.is_linked() {
@@ -2117,7 +2255,7 @@ fn unregister_thread(thread: ThreadPtr) {
 /// `free_thread`. Snapshotting pointers and releasing the lock first would let
 /// a thread be freed before the callback dereferenced it.
 ///
-/// Lock order is `ALL_THREADS` then the per-CPU scheduler lock; the reaper
+/// Lock order is `ALL_THREADS` then the per-CPU scheduler lock. The reaper
 /// releases its CPU lock before unregistering, so there is no cycle.
 fn for_each_process_thread(pid: usize, mut f: impl FnMut(ThreadPtr)) {
     let all = ALL_THREADS.lock();
@@ -2125,10 +2263,12 @@ fn for_each_process_thread(pid: usize, mut f: impl FnMut(ThreadPtr)) {
         return;
     };
 
-    for thread in list.iter() {
+    let mut cursor = list.front();
+    while let Some(thread) = cursor.clone_pointer() {
         if thread.belongs_to_process(pid) {
-            f(NonNull::from(thread));
+            f(linked_thread_ptr(thread));
         }
+        cursor.move_next();
     }
 }
 
@@ -2143,32 +2283,84 @@ fn for_each_process_thread(pid: usize, mut f: impl FnMut(ThreadPtr)) {
 fn with_thread<R>(tid: usize, f: impl FnOnce(ThreadPtr) -> R) -> Option<R> {
     let all = ALL_THREADS.lock();
     let list = all.as_ref()?;
-    let thread = list
-        .iter()
-        .find(|thread| thread.id == tid && thread.observed_state() != ThreadState::Exited)?;
-    Some(f(NonNull::from(thread)))
+    let mut cursor = list.front();
+    while let Some(thread) = cursor.clone_pointer() {
+        if thread.id == tid && thread.observed_state() != ThreadState::Exited {
+            return Some(f(linked_thread_ptr(thread)));
+        }
+        cursor.move_next();
+    }
+    None
 }
 
+/// Returns the explicit CPU mask of a live userspace thread, if set.
+pub(super) fn thread_affinity(tid: usize) -> Option<Option<Arc<[u8]>>> {
+    with_thread(tid, |pointer| {
+        let thread = thread_ref(&pointer);
+        (!thread.is_kernel()).then(|| thread.affinity())
+    })?
+}
+
+/// Changes the mask while holding the stable owning CPU's scheduler lock.
+pub(super) fn set_thread_affinity(tid: usize, mask: Arc<[u8]>) -> bool {
+    let scheduler = scheduler();
+    let Some((previous, kick)) = with_thread(tid, |pointer| {
+        let thread = thread_ref(&pointer);
+        if thread.is_kernel() {
+            return None;
+        }
+        loop {
+            let owner = thread.cpu();
+            let mut cpu = scheduler.cpu(owner).lock();
+            if thread.cpu() != owner {
+                continue;
+            }
+            let state = thread.observed_state();
+            if state == ThreadState::Exited {
+                return None;
+            }
+            let excludes_owner = !mask_contains(&mask, owner);
+            let previous = thread.swap_affinity(Some(Arc::clone(&mask)));
+            let kick = excludes_owner && matches!(state, ThreadState::Ready | ThreadState::Running);
+            if kick {
+                cpu.affinity_pending |= thread.is_runq_linked();
+                cpu.need_resched = true;
+            }
+            return Some((previous, kick.then_some(owner)));
+        }
+    })
+    .flatten() else {
+        return false;
+    };
+    drop(previous);
+    if let Some(cpu) = kick {
+        let _preempt = smp::disable_preemption();
+        scheduler.kick_cpu(cpu, Some(arch::thiscpu().id), CpuKick::Resched);
+    }
+    true
+}
+
+/// Recovers the stored allocation pointer from a live intrusive list entry.
+fn linked_thread_ptr(thread: UnsafeRef<Thread>) -> ThreadPtr {
+    NonNull::new(UnsafeRef::into_raw(thread)).expect("sched: null thread link")
+}
+
+/// Borrows a record while its execution, registry entry, or reaper owns it.
 #[inline]
-fn thread_ref(thread: ThreadPtr) -> &'static Thread {
-    // SAFETY: scheduler `ThreadPtr` values point to leaked thread allocations
-    // that remain live until explicit reaping.
+fn thread_ref(thread: &ThreadPtr) -> &Thread {
+    // SAFETY: callers retain the live allocation through the borrow.
     unsafe { thread.as_ref() }
-}
-
-#[inline]
-fn thread_mut(thread: ThreadPtr) -> &'static mut Thread {
-    // SAFETY: callers hold the scheduler lock that owns this thread's mutable
-    // state and therefore have exclusive access.
-    unsafe { &mut *thread.as_ptr() }
 }
 
 fn window_length_ns(thread: &Thread) -> u64 {
     thread
+        .scheduling
         .cpu_last_update_ns
-        .saturating_sub(thread.cpu_window_start_ns)
+        .get()
+        .saturating_sub(thread.scheduling.cpu_window_start_ns.get())
         .max(1)
 }
+/// Applies the local and remote rules for immediate priority preemption.
 fn should_preempt(priority: u8, current: u8, remote: bool) -> bool {
     if priority >= current {
         return false;
@@ -2189,6 +2381,7 @@ fn scheduler() -> &'static Scheduler {
     SCHEDULER.get().expect("sched: init before use")
 }
 
+/// Marks the receiving CPU's current thread for a scheduling decision.
 pub(crate) fn request_reschedule_ipi() {
     let Some(cpu) = arch::thiscpu_opt() else {
         return;
@@ -2214,6 +2407,7 @@ pub(crate) fn request_deadline_refresh_ipi() {
 
 // Keep long-term load distribution and thread reaping out of the trap-return
 // hot path and in ordinary thread context.
+/// Reaps retired scheduler resources and periodically balances CPU load.
 fn maintenance_thread() {
     let mut random = clock::monotonic_ns() ^ 0x9E37_79B9_7F4A_7C15;
     let mut next_balance = clock::monotonic_ns().saturating_add(balance_delay_ns(&mut random));
@@ -2236,6 +2430,7 @@ fn maintenance_thread() {
     }
 }
 
+/// Varies the balance interval to avoid periodic alignment with other work.
 fn balance_delay_ns(random: &mut u64) -> u64 {
     if *random == 0 {
         *random = 0xA076_1D64_78BD_642F;
@@ -2275,17 +2470,24 @@ where
 
 /// Spawns the initial thread of a userspace process.
 pub(crate) fn run_user(process: Arc<Process>, entry: u64, stack: u64) -> usize {
-    scheduler().spawn_user(process, entry, stack)
+    let tid = process.pid();
+    scheduler().spawn_user(process, UserStart::Process { entry, stack }, tid, 0)
 }
 
 /// Spawns another userspace thread in an existing process.
 pub(crate) fn run_user_thread(
     process: Arc<Process>,
+    tid: usize,
     entry: u64,
     stack: u64,
     thread_pointer: u64,
 ) -> usize {
-    scheduler().spawn_user_thread(process, entry, stack, thread_pointer)
+    scheduler().spawn_user(
+        process,
+        UserStart::Thread { entry, stack },
+        tid,
+        thread_pointer,
+    )
 }
 
 /// Spawns a fork child from the current user syscall frame.
@@ -2294,7 +2496,8 @@ pub(crate) fn run_forked_user(
     parent_frame: &TrapFrame,
     thread_pointer: u64,
 ) -> usize {
-    scheduler().spawn_forked_user(process, parent_frame, thread_pointer)
+    let tid = process.pid();
+    scheduler().spawn_user(process, UserStart::Fork(parent_frame), tid, thread_pointer)
 }
 
 /// Spawns an interrupt-thread style task with the supplied argument.
@@ -2357,16 +2560,10 @@ pub(crate) fn process_nice(pid: usize) -> Option<i8> {
     let mut nice = None;
     for_each_process_thread(pid, |thread| {
         if nice.is_none() {
-            nice = Some(thread_ref(thread).nice());
+            nice = Some(thread_ref(&thread).nice());
         }
     });
     nice
-}
-
-/// Returns the scheduling priority of a thread, for priority inheritance.
-pub(crate) fn thread_priority(thread: *mut Thread) -> u8 {
-    let thread = NonNull::new(thread).expect("sched: null thread priority query");
-    thread_ref(thread).effective_priority()
 }
 
 /// Lends `priority` to `thread` while a waiter blocks on a lock it holds.
@@ -2424,7 +2621,7 @@ pub(crate) fn yield_current() {
 
 /// Returns whether `tid` is a live thread of `pid`.
 pub(crate) fn thread_belongs_to(tid: usize, pid: usize) -> bool {
-    with_thread(tid, |thread| thread_ref(thread).belongs_to_process(pid)).unwrap_or(false)
+    with_thread(tid, |thread| thread_ref(&thread).belongs_to_process(pid)).unwrap_or(false)
 }
 
 /// Sets the debug name of a live thread belonging to `pid`.
@@ -2432,7 +2629,7 @@ pub(crate) fn thread_belongs_to(tid: usize, pid: usize) -> bool {
 /// Returns whether the thread was found.
 pub(crate) fn set_thread_name(tid: usize, pid: usize, name: &[u8]) -> bool {
     with_thread(tid, |thread| {
-        let thread = thread_ref(thread);
+        let thread = thread_ref(&thread);
         if !thread.belongs_to_process(pid) {
             return false;
         }
@@ -2445,7 +2642,7 @@ pub(crate) fn set_thread_name(tid: usize, pid: usize, name: &[u8]) -> bool {
 /// Reads the debug name of a live thread belonging to `pid`.
 pub(crate) fn thread_name(tid: usize, pid: usize) -> Option<([u8; ThreadName::CAPACITY], usize)> {
     with_thread(tid, |thread| {
-        let thread = thread_ref(thread);
+        let thread = thread_ref(&thread);
         if !thread.belongs_to_process(pid) {
             return None;
         }

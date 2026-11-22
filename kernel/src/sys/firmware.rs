@@ -1,4 +1,8 @@
-//! Minimal bootloader firmware-data access used before drivers are loaded.
+//! Validated access to firmware data and Limine boot modules.
+//!
+//! Platform initialization and early drivers consume these borrowed mappings.
+//! Device tree lookups on RISC-V prefer a supplied module and fall back to the
+//! bootloader device tree response.
 
 use core::{ptr::NonNull, slice};
 
@@ -49,12 +53,27 @@ static RSDP_REQUEST: RsdpRequest = RsdpRequest::new();
 #[unsafe(link_section = ".requests")]
 static DEVICE_TREE_BLOB_REQUEST: DeviceTreeBlobRequest = DeviceTreeBlobRequest::new();
 
+#[used]
+#[unsafe(link_section = ".requests")]
+static DATE_AT_BOOT_REQUEST: limine::request::DateAtBootRequest =
+    limine::request::DateAtBootRequest::new();
+
+/// Copies Limine's Unix boot timestamp as nanoseconds before reclaiming loader memory.
+pub(crate) fn boot_time_ns() -> Option<u64> {
+    DATE_AT_BOOT_REQUEST
+        .get_response()?
+        .timestamp()
+        .as_secs()
+        .checked_mul(1_000_000_000)
+        .filter(|&ns| ns != 0 && ns <= i64::MAX as u64)
+}
+
 /// Returns the validated ACPI RSDP supplied by the bootloader.
 #[cfg(target_arch = "x86_64")]
 pub fn acpi_rsdp() -> Option<&'static [u8]> {
     let response = RSDP_REQUEST.get_response()?;
     let pointer = response.address() as *const u8;
-    // SAFETY: Limine guarantees a persistent RSDP mapping; `rsdp_length`
+    // SAFETY: Limine guarantees a persistent RSDP mapping. `rsdp_length`
     // validates the fixed header before trusting the complete length.
     let length = unsafe { rsdp_length(pointer)? };
     // SAFETY: the validated complete RSDP remains mapped for kernel lifetime.
@@ -94,6 +113,7 @@ pub fn boot_module(tag: &[u8]) -> Option<&'static [u8]> {
         .and_then(module_bytes)
 }
 
+/// Locates the configured device tree in the Limine module list.
 #[cfg(target_arch = "riscv64")]
 fn dtb_module() -> Option<&'static [u8]> {
     let response = MODULE_REQUEST.get_response()?;
@@ -125,6 +145,7 @@ fn dtb_module() -> Option<&'static [u8]> {
         .find_map(|module| module_bytes(module).and_then(validate_dtb))
 }
 
+/// Builds a validated device tree slice from the dedicated Limine response.
 #[cfg(target_arch = "riscv64")]
 fn dtb_response() -> Option<&'static [u8]> {
     let response = DEVICE_TREE_BLOB_REQUEST.get_response()?;
@@ -135,6 +156,7 @@ fn dtb_response() -> Option<&'static [u8]> {
     Some(unsafe { slice::from_raw_parts(pointer, length) })
 }
 
+/// Borrows the bytes of a bootloader module with a populated mapping.
 fn module_bytes(module: &limine::file::File) -> Option<&'static [u8]> {
     let length = usize::try_from(module.size()).ok()?;
     let pointer = NonNull::new(module.addr())?;
@@ -146,6 +168,7 @@ fn module_bytes(module: &limine::file::File) -> Option<&'static [u8]> {
     Some(unsafe { slice::from_raw_parts(pointer.as_ptr(), length) })
 }
 
+/// Checks the device tree prefix and trims the slice to its advertised size.
 #[cfg(target_arch = "riscv64")]
 fn validate_dtb(bytes: &'static [u8]) -> Option<&'static [u8]> {
     let header = bytes.get(..8)?;
@@ -187,6 +210,7 @@ pub fn all_cpus_support_sstc() -> Option<bool> {
     Some(any)
 }
 
+/// Checks the structured ISA extension list or the legacy ISA string.
 #[cfg(target_arch = "riscv64")]
 fn cpu_supports_sstc(cpu: fdt::standard_nodes::Cpu<'_, '_>) -> bool {
     cpu.property("riscv,isa-extensions")
@@ -202,6 +226,10 @@ fn cpu_supports_sstc(cpu: fdt::standard_nodes::Cpu<'_, '_>) -> bool {
         .unwrap_or(false)
 }
 
+/// Checks the RSDP signature, length, and revision-specific checksums.
+///
+/// # Safety
+/// A non-null pointer must refer to the complete bootloader-provided RSDP.
 #[cfg(target_arch = "x86_64")]
 unsafe fn rsdp_length(pointer: *const u8) -> Option<usize> {
     if pointer.is_null() {
@@ -226,6 +254,10 @@ unsafe fn rsdp_length(pointer: *const u8) -> Option<usize> {
     (checksum(complete) == 0).then_some(length)
 }
 
+/// Validates the FDT magic word and advertised size.
+///
+/// # Safety
+/// A non-null pointer must permit reading the first eight bytes of the FDT.
 #[cfg(target_arch = "riscv64")]
 unsafe fn dtb_length(pointer: *const u8) -> Option<usize> {
     if pointer.is_null() {

@@ -1,7 +1,11 @@
 //! Persistent completion and generation notifications on shared parking.
+//!
+//! Producers publish a level or generation change from thread or IRQ context.
+//! A waiting thread captures a generation before checking its predicate,
+//! then gives the parking backend that generation to validate on registration.
 
 use super::{
-    parking::wait::{self, Entry, INLINE_WAITERS, WaitSource},
+    parking::{self, Entry, INLINE_WAITERS, WaitSource},
     sync::MutexGuard,
 };
 use alloc::{sync::Arc, vec::Vec};
@@ -22,7 +26,7 @@ const GENERATION_MASK: u64 = !(SIGNALED | QUEUED);
 ///
 /// Waiting requires sleepable thread context, including ready fast paths.
 /// Signaling, resetting, and waking are allocation-free and IRQ-safe. Wake
-/// fan-out and parking-bucket contention are not bounded; use a Service when
+/// fan-out and parking-bucket contention are unbounded. Use a Service when
 /// a hard handler needs bounded notification work.
 pub struct Event {
     // Combining the level, epoch and queue hint makes registration revalidation
@@ -104,7 +108,7 @@ impl Event {
         if previous & QUEUED == 0 {
             0
         } else {
-            wait::wake_all(self)
+            parking::wake_all(self)
         }
     }
 
@@ -115,11 +119,11 @@ impl Event {
     }
 
     /// Publishes a transient notification and selects the oldest queued waiter.
-    /// Unregistered listeners also observe the changed epoch; predicate waits
+    /// Unregistered listeners also observe the changed epoch. Predicate waits
     /// must allow spurious returns. Returns whether a queued waiter was selected.
     pub fn wake_one(&self) -> bool {
         let previous = self.state.fetch_add(GENERATION_STEP, Ordering::AcqRel);
-        previous & QUEUED != 0 && wait::wake_one(self)
+        previous & QUEUED != 0 && parking::wake_one(self)
     }
 
     /// Publishes a transient notification and wakes all queued waiters.
@@ -129,7 +133,7 @@ impl Event {
         if previous & QUEUED == 0 {
             0
         } else {
-            wait::wake_all(self)
+            parking::wake_all(self)
         }
     }
 
@@ -140,32 +144,20 @@ impl Event {
 
     /// Waits for one event and returns its index. Already-ready entries are
     /// checked in index order. Duplicate events are allowed. Up to eight entries
-    /// use stack storage; larger sets allocate. Panics on an empty set or when
+    /// use stack storage. Larger sets allocate. Panics on an empty set or when
     /// called outside sleepable thread context.
     pub fn wait_any(events: &[&Event]) -> usize {
-        assert!(!events.is_empty(), "event: empty wait set");
-        wait::assert_wait_context();
-        if events.len() <= INLINE_WAITERS {
-            let mut entries = [events[0].listen().entry(); INLINE_WAITERS];
-            for (entry, event) in entries.iter_mut().zip(events) {
-                *entry = event.listen().entry();
-            }
-            wait::wait(&entries[..events.len()], || {})
-        } else {
-            let entries = events
-                .iter()
-                .map(|event| event.listen().entry())
-                .collect::<Vec<_>>();
-            wait::wait(&entries, || {})
-        }
+        wait_entries(events.iter().map(|event| event.listen().entry()))
     }
 
+    /// Reads the notification epoch independently of the persistent level.
     pub(crate) fn generation(&self) -> u64 {
         self.state.load(Ordering::Acquire) & GENERATION_MASK
     }
 }
 
 impl<'event> EventListener<'event> {
+    /// Builds a parking entry that retains this listener's epoch.
     pub(crate) fn entry(&self) -> Entry<'event> {
         Entry {
             source: self.event,
@@ -176,18 +168,7 @@ impl<'event> EventListener<'event> {
     /// Waits using generations captured before the caller checked readiness.
     /// No notification between that check and wait registration can be lost.
     pub fn wait_any(listeners: &[Self]) -> usize {
-        assert!(!listeners.is_empty(), "event: empty listener set");
-        wait::assert_wait_context();
-        if listeners.len() <= INLINE_WAITERS {
-            let mut entries = [listeners[0].entry(); INLINE_WAITERS];
-            for (entry, listener) in entries.iter_mut().zip(listeners) {
-                *entry = listener.entry();
-            }
-            wait::wait(&entries[..listeners.len()], || {})
-        } else {
-            let entries = listeners.iter().map(Self::entry).collect::<Vec<_>>();
-            wait::wait(&entries, || {})
-        }
+        wait_entries(listeners.iter().map(Self::entry))
     }
 
     /// Whether this listener has observed a persistent or transient notification.
@@ -197,16 +178,35 @@ impl<'event> EventListener<'event> {
 
     /// Waits for a signal or notification since this listener was captured.
     pub fn wait(self) {
-        wait::wait(core::slice::from_ref(&self.entry()), || {});
+        parking::wait(core::slice::from_ref(&self.entry()), || {});
     }
 
     /// Registers before releasing the predicate mutex, waits, then reacquires
     /// it. Check the predicate in a loop under the same mutex. Unlock runs
-    /// outside the parking bucket; no protected reference survives that unlock.
+    /// outside the parking bucket. No protected reference survives that unlock.
     pub fn wait_releasing<'a, T: ?Sized>(self, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
         let mutex = guard.mutex();
-        wait::wait(core::slice::from_ref(&self.entry()), || drop(guard));
+        parking::wait(core::slice::from_ref(&self.entry()), || drop(guard));
         mutex.lock()
+    }
+}
+
+/// Materializes wait entries on the stack for small sets before parking.
+fn wait_entries<'event>(mut entries: impl ExactSizeIterator<Item = Entry<'event>>) -> usize {
+    let count = entries.len();
+    assert!(count != 0, "event: empty wait set");
+    parking::assert_wait_context();
+
+    if count <= INLINE_WAITERS {
+        let first = entries.next().expect("event: missing first wait entry");
+        let mut inline = [first; INLINE_WAITERS];
+        for (slot, entry) in inline[1..count].iter_mut().zip(entries) {
+            *slot = entry;
+        }
+        parking::wait(&inline[..count], || {})
+    } else {
+        let entries = entries.collect::<Vec<_>>();
+        parking::wait(&entries, || {})
     }
 }
 
@@ -236,19 +236,22 @@ impl Default for Event {
 }
 
 /// Internal ticket API for predicates that span unlocked work (VM, semaphores).
-/// Shares Event's epoch and registration protocol; no second generation atomic.
+/// Shares Event's epoch and registration protocol.
 pub(crate) struct SequenceEvent(Event);
 
 impl SequenceEvent {
     pub(crate) const fn new() -> Self {
         Self(Event::new())
     }
+    /// Captures a ticket before testing the caller's predicate.
     pub(crate) fn observe(&self) -> u64 {
         self.0.generation()
     }
+    /// Advances the ticket and wakes registered waiters.
     pub(crate) fn notify(&self) {
         self.0.wake_all();
     }
+    /// Waits until the captured ticket changes.
     pub(crate) fn wait(&self, ticket: u64) {
         EventListener {
             event: &self.0,

@@ -1,7 +1,7 @@
 //!
 //! # Kernel Log Packets
 //!
-//! Wire format of a kernel log record and the wait-free ring that stores them.
+//! Wire format and storage for kernel log records.
 //!
 //! Every message the kernel emits becomes one self-describing *packet*: a
 //! fixed header carrying the level, monotonic timestamp, sequence number and
@@ -9,16 +9,14 @@
 //! same bytes are handed to userspace through `/dev/klog`, so the layout is
 //! part of the kernel ABI and only ever grows at the end of the header.
 //!
-//! Records live in a power-of-two array of fixed slots. Writers claim a slot
-//! with a single atomic increment and publish it with one release store, so a
-//! producer never blocks, never allocates and never takes a lock. Readers use
-//! the publication word as a sequence lock: they validate it before and after
-//! copying, which lets a slow reader be overrun without ever observing a torn
-//! record.
-//!
+//! Writers reserve monotonically increasing sequences and publish records under
+//! per-slot IRQ locks. Readers take the same lock to copy a complete packet.
+//! Independent slots can be accessed concurrently. The panic path skips a busy
+//! slot so it can still report if the lock owner stopped during panic handling.
 
-use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
+
+use crate::sys::smp::IrqSpinLock;
 
 /// Magic word starting every packet, `"KLOG"` in ASCII.
 ///
@@ -51,7 +49,6 @@ pub const FILE_LIMIT: usize = 48;
 pub const MESSAGE_LIMIT: usize = PAYLOAD_CAPACITY - SUBSYSTEM_LIMIT - FILE_LIMIT;
 
 const SLOT_MASK: u64 = RING_SLOTS as u64 - 1;
-const COMMITTED: u64 = 1;
 
 /// The message text did not fit and was cut short.
 pub const FLAG_TRUNCATED: u8 = 1 << 0;
@@ -64,7 +61,7 @@ pub const FLAG_EMERGENCY: u8 = 1 << 2;
 
 /// Fixed-size prefix shared by every kernel log packet.
 ///
-/// The field order is frozen; `/dev/klog` readers decode these bytes directly.
+/// The field order is fixed for `/dev/klog` readers.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Header {
@@ -164,15 +161,16 @@ pub struct RecordData<'a> {
 
 /// Outcome of copying one record out of the ring.
 pub enum Fetch {
-    /// The packet was copied and occupies the returned number of bytes.
-    Ready(usize),
+    /// The complete packet was copied.
+    Ready,
     /// The record has been claimed but is not published yet.
     Pending,
-    /// The record was overwritten; resume from the returned sequence.
+    /// The record was overwritten. Resume from the returned sequence.
     Lost(u64),
 }
 
-/// A decoded packet held in caller-owned storage.
+/// A packet and its decoded header. A zero length denotes an unused buffer.
+#[derive(Clone, Copy)]
 pub struct PacketBuffer {
     bytes: [u8; MAX_PACKET_SIZE],
     length: usize,
@@ -202,7 +200,7 @@ impl PacketBuffer {
     /// Returns the subsystem tag of the buffered packet.
     pub fn subsystem(&self) -> &[u8] {
         let end = HEADER_SIZE + self.header.subsystem_len as usize;
-        &self.bytes[HEADER_SIZE..end.min(self.length)]
+        self.bytes().get(HEADER_SIZE..end).unwrap_or_default()
     }
 
     /// Returns the message text of the buffered packet.
@@ -223,35 +221,9 @@ impl Default for PacketBuffer {
     }
 }
 
-/// One ring entry plus the publication word guarding it.
-struct Slot {
-    /// `0` while never written, otherwise `(sequence << 1) | committed`.
-    state: AtomicU64,
-    /// Record metadata, valid only while `state` reports a committed sequence.
-    header: UnsafeCell<Header>,
-    /// Subsystem, source path and message bytes, in that order.
-    payload: UnsafeCell<[u8; PAYLOAD_CAPACITY]>,
-}
-
-// SAFETY: slot contents are only reached through the publication word. A
-// producer owns a slot exclusively between claiming a sequence and publishing
-// it, and consumers copy the contents out under a sequence-lock validation that
-// discards anything a concurrent producer touched.
-unsafe impl Sync for Slot {}
-
-impl Slot {
-    const fn new() -> Self {
-        Self {
-            state: AtomicU64::new(0),
-            header: UnsafeCell::new(Header::empty()),
-            payload: UnsafeCell::new([0; PAYLOAD_CAPACITY]),
-        }
-    }
-}
-
-/// Wait-free multi-producer ring of kernel log records.
+/// Fixed-capacity multi-producer ring of kernel log records.
 pub struct Ring {
-    slots: [Slot; RING_SLOTS],
+    slots: [IrqSpinLock<PacketBuffer>; RING_SLOTS],
     next: AtomicU64,
     truncated: AtomicU64,
 }
@@ -266,7 +238,7 @@ impl Ring {
     /// Creates an empty ring.
     pub const fn new() -> Self {
         Self {
-            slots: [const { Slot::new() }; RING_SLOTS],
+            slots: [const { IrqSpinLock::new(PacketBuffer::new()) }; RING_SLOTS],
             next: AtomicU64::new(0),
             truncated: AtomicU64::new(0),
         }
@@ -290,18 +262,24 @@ impl Ring {
         self.truncated.load(Ordering::Relaxed)
     }
 
-    /// Stores one record and returns the sequence it was given.
-    ///
-    /// The claim is a single atomic increment and the publish is a single
-    /// release store, so this never blocks and is safe from interrupt context.
-    pub fn append(&self, record: &RecordData<'_>) -> u64 {
+    /// Publishes a record from thread or interrupt context without allocating.
+    pub(super) fn append(&self, record: &RecordData<'_>) {
         let sequence = self.next.fetch_add(1, Ordering::Relaxed);
+        let packet = self.encode(sequence, record);
         let slot = &self.slots[(sequence & SLOT_MASK) as usize];
 
-        // Retire the previous generation before touching its bytes so a reader
-        // copying it observes the sequence change and discards the result.
-        slot.state.store(sequence << 1, Ordering::Release);
+        if record.flags & FLAG_EMERGENCY != 0 {
+            // A CPU stopped for panic reporting may still own this slot.
+            if let Some(mut slot) = slot.try_lock() {
+                Self::publish(&mut slot, packet);
+            }
+        } else {
+            Self::publish(&mut slot.lock(), packet);
+        }
+    }
 
+    /// Encodes the header and payload before entering the slot's IRQ lock.
+    fn encode(&self, sequence: u64, record: &RecordData<'_>) -> PacketBuffer {
         let subsystem = clamp(record.subsystem, SUBSYSTEM_LIMIT);
         let file = clamp(record.file, FILE_LIMIT);
         let room = PAYLOAD_CAPACITY - subsystem.len() - file.len();
@@ -328,81 +306,44 @@ impl Ring {
             ..Header::empty()
         };
 
-        // SAFETY: this producer owns the slot for the whole window between the
-        // reservation store above and the publication store below. Any reader
-        // that observes those bytes also observes the state change and throws
-        // the copy away.
-        unsafe {
-            let payload = &mut *slot.payload.get();
-            let mut cursor = 0;
-            for part in [subsystem, file, message] {
-                payload[cursor..cursor + part.len()].copy_from_slice(part);
-                cursor += part.len();
-            }
-            slot.header.get().write(header);
-        }
+        let mut packet = PacketBuffer::new();
+        let mut encoded = [0; HEADER_SIZE];
+        header.encode(&mut encoded);
+        packet.bytes[..HEADER_SIZE].copy_from_slice(&encoded);
 
-        slot.state
-            .store((sequence << 1) | COMMITTED, Ordering::Release);
-        sequence
+        let mut offset = HEADER_SIZE;
+        for part in [subsystem, file, message] {
+            packet.bytes[offset..offset + part.len()].copy_from_slice(part);
+            offset += part.len();
+        }
+        packet.length = offset;
+        packet.header = header;
+        packet
     }
 
-    /// Copies the record at `sequence` into `out`.
+    /// Keeps a delayed producer from overwriting a newer generation.
+    fn publish(slot: &mut PacketBuffer, packet: PacketBuffer) {
+        if slot.length == 0 || slot.header.sequence < packet.header.sequence {
+            *slot = packet;
+        }
+    }
+
+    /// Copies the complete record at `sequence` into `out` if present.
     pub fn fetch(&self, sequence: u64, out: &mut PacketBuffer) -> Fetch {
-        let slot = &self.slots[(sequence & SLOT_MASK) as usize];
-
-        let before = slot.state.load(Ordering::Acquire);
-        if before == 0 {
-            return Fetch::Pending;
+        let oldest = self.first_sequence();
+        if sequence < oldest {
+            return Fetch::Lost(oldest);
         }
 
-        let stored = before >> 1;
-        if stored > sequence {
-            return Fetch::Lost(self.first_sequence());
+        let slot = self.slots[(sequence & SLOT_MASK) as usize].lock();
+        if slot.length == 0 || slot.header.sequence < sequence {
+            Fetch::Pending
+        } else if slot.header.sequence > sequence {
+            Fetch::Lost(self.first_sequence())
+        } else {
+            *out = *slot;
+            Fetch::Ready
         }
-        if stored < sequence || before & COMMITTED == 0 {
-            return Fetch::Pending;
-        }
-
-        // SAFETY: the publication word reported this generation as committed.
-        // Both reads are volatile so the compiler cannot split, merge or hoist
-        // them across the validation load that follows, and the copies are
-        // discarded whenever a producer moved the slot on underneath them.
-        let (header, payload) = unsafe {
-            (
-                slot.header.get().read_volatile(),
-                slot.payload.get().read_volatile(),
-            )
-        };
-
-        if slot.state.load(Ordering::Acquire) != before {
-            return Fetch::Lost(self.first_sequence());
-        }
-
-        // Lengths are re-clamped even though the sequence lock validated the
-        // copy, so a corrupt header can never index outside the payload.
-        let subsystem_len = (header.subsystem_len as usize).min(PAYLOAD_CAPACITY);
-        let file_len = (header.file_len as usize).min(PAYLOAD_CAPACITY - subsystem_len);
-        let message_len =
-            (header.message_len as usize).min(PAYLOAD_CAPACITY - subsystem_len - file_len);
-        let payload_len = subsystem_len + file_len + message_len;
-
-        let header = Header {
-            subsystem_len: subsystem_len as u8,
-            file_len: file_len as u8,
-            message_len: message_len as u16,
-            length: (HEADER_SIZE + payload_len) as u16,
-            ..header
-        };
-
-        let mut encoded = [0u8; HEADER_SIZE];
-        header.encode(&mut encoded);
-        out.bytes[..HEADER_SIZE].copy_from_slice(&encoded);
-        out.bytes[HEADER_SIZE..HEADER_SIZE + payload_len].copy_from_slice(&payload[..payload_len]);
-        out.length = HEADER_SIZE + payload_len;
-        out.header = header;
-
-        Fetch::Ready(out.length)
     }
 }
 

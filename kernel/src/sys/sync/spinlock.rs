@@ -10,7 +10,7 @@ use core::{
 use crate::sys::smp::{self, PreemptGuard};
 
 /// Protects short thread-only sections without masking interrupts.
-/// Hard handlers must use `IrqSpinLock` instead; they may interrupt this owner.
+/// Hard handlers may interrupt this owner and must use `IrqSpinLock`.
 pub struct SpinLock<T> {
     locked: AtomicBool,
     value: UnsafeCell<T>,

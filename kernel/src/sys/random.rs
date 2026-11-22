@@ -2,15 +2,16 @@
 //!
 //! Each CPU owns a ChaCha20 generator behind an IRQ-safe spinlock, so random
 //! bytes are available from interrupt context and CPUs do not contend on a
-//! single global lock. After every generated block the key is replaced with
-//! fresh keystream, giving forward secrecy: recovering the current state does
-//! not reveal previously returned bytes.
+//! single global lock. Each new block replaces the key with withheld
+//! keystream to limit recovery of earlier output from a later state snapshot.
+//! Seeding falls back to timing and kernel state when hardware entropy is
+//! unavailable. This fallback provides no cryptographic entropy guarantee.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
     arch,
-    sys::{clock, smp::IrqSpinLock, sync::Once},
+    sys::{clock, smp::IrqSpinLock},
 };
 
 const BLOCK_SIZE: usize = 64;
@@ -25,8 +26,8 @@ const RESEED_INTERVAL_BYTES: u64 = 1 << 20;
 static GENERATORS: [IrqSpinLock<Option<Generator>>; MAX_GENERATORS] =
     [const { IrqSpinLock::new(None) }; MAX_GENERATORS];
 static SEED_COUNTER: AtomicU64 = AtomicU64::new(0);
-static INITIALIZED: Once<()> = Once::new();
 
+/// Per-slot key, counter, and unconsumed keystream.
 struct Generator {
     key: [u32; 8],
     counter: u64,
@@ -36,12 +37,9 @@ struct Generator {
     since_reseed: u64,
 }
 
-/// Initializes the kernel random generator.
+/// Seeds the boot CPU's generator if early callers have yet to use it.
 pub(crate) fn init() {
-    INITIALIZED.call_once(|| {
-        let mut slot = GENERATORS[0].lock();
-        *slot = Some(Generator::seeded());
-    });
+    GENERATORS[0].lock().get_or_insert_with(Generator::seeded);
 }
 
 /// Fills `output` with pseudorandom bytes.
@@ -79,6 +77,7 @@ fn local_generator() -> &'static IrqSpinLock<Option<Generator>> {
 }
 
 impl Generator {
+    /// Mixes timing and CPU state with hardware entropy when available.
     fn seeded() -> Self {
         let marker = 0u8;
         let unique = SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -131,6 +130,7 @@ impl Generator {
         self.discard_block();
     }
 
+    /// Folds a word into the key, nonce, and counter.
     fn mix_word(&mut self, word: u64) {
         let mut mixer = word ^ self.counter ^ u64::from(self.nonce[0]).rotate_left(32);
         for (index, key) in self.key.iter_mut().enumerate() {
@@ -148,6 +148,7 @@ impl Generator {
         self.used = BLOCK_SIZE;
     }
 
+    /// Consumes buffered keystream and erases the bytes as they are read.
     fn fill(&mut self, output: &mut [u8]) {
         let mut written = 0;
         while written < output.len() {
@@ -164,6 +165,7 @@ impl Generator {
         }
     }
 
+    /// Generates a block and uses its first half to replace the key.
     fn refill(&mut self) {
         let mut state = [
             CHACHA_CONSTANTS[0],
@@ -201,7 +203,6 @@ impl Generator {
             self.block[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
         }
         self.counter = self.counter.wrapping_add(1);
-        self.used = 0;
 
         // Rekey from the first half of the fresh keystream and withhold those
         // bytes from callers, so the state cannot reproduce earlier output.
@@ -217,6 +218,7 @@ impl Generator {
     }
 }
 
+/// Applies one ChaCha quarter-round to four state words.
 fn quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
     let (mut a_value, mut b_value, mut c_value, mut d_value) =
         (state[a], state[b], state[c], state[d]);

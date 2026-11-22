@@ -16,18 +16,16 @@ use core::{
 
 use crate::{
     mem::{IoSink, IoSource, VmObject},
-    sys::{
-        clock,
-        sync::{Mutex, Once},
-    },
+    sys::sync::{Mutex, Once},
 };
 
 use super::{
     error::{Error, Result},
     path,
     vnode::{
-        CreateKind, DirEntry, FileSystem, FilesystemId, IoctlContext, NodeId, PollEvents, SetAttr,
-        StatFs, TerminalState, Vnode, VnodeAttr, VnodeKey, VnodeKind, VnodeOps,
+        CreateKind, DirEntry, FileSystem, FileTimes, FilesystemId, IoctlContext, NodeId,
+        PollEvents, SetAttr, StatFs, TerminalState, Vnode, VnodeAttr, VnodeKey, VnodeKind,
+        VnodeOps,
     },
 };
 
@@ -404,8 +402,11 @@ impl DeviceInfo {
             .into_bytes());
         }
         let mut words: Vec<_> = bytes
-            .chunks_exact(8)
-            .map(|word| u64::from_ne_bytes(word.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .copied()
+            .map(u64::from_ne_bytes)
             .collect();
         while words.len() > 1 && words.last() == Some(&0) {
             words.pop();
@@ -473,9 +474,7 @@ struct DevfsNode {
     kind: VnodeKind,
     mode: AtomicU16,
     links: AtomicU64,
-    accessed_ns: AtomicU64,
-    modified_ns: AtomicU64,
-    changed_ns: AtomicU64,
+    times: FileTimes,
     lifecycle: AtomicU64,
     data: DevfsData,
 }
@@ -793,7 +792,6 @@ impl Devfs {
         mode: u16,
         data: DevfsData,
     ) -> Vnode {
-        let now = clock::monotonic_ns();
         let links = if kind == VnodeKind::Directory { 2 } else { 1 };
         Vnode::new(
             VnodeKey {
@@ -807,9 +805,7 @@ impl Devfs {
                 kind,
                 mode: AtomicU16::new(mode),
                 links: AtomicU64::new(links),
-                accessed_ns: AtomicU64::new(now),
-                modified_ns: AtomicU64::new(now),
-                changed_ns: AtomicU64::new(now),
+                times: FileTimes::new(),
                 lifecycle: AtomicU64::new(0),
                 data,
             }),
@@ -874,14 +870,11 @@ impl DevfsNode {
     }
 
     fn touch_accessed(&self) {
-        self.accessed_ns
-            .store(clock::monotonic_ns(), Ordering::Release);
+        self.times.touch_accessed();
     }
 
     fn touch_modified(&self) {
-        let now = clock::monotonic_ns();
-        self.modified_ns.store(now, Ordering::Release);
-        self.changed_ns.store(now, Ordering::Release);
+        self.times.touch_modified();
     }
 
     /// Reports why a namespace mutation cannot be performed.
@@ -1052,15 +1045,16 @@ impl VnodeOps for DevfsNode {
                 operations.size()
             }
         };
+        let times = self.times.snapshot();
         Ok(VnodeAttr {
             key: vnode.key(),
             kind: self.kind,
             size,
             links: self.links.load(Ordering::Acquire),
             mode: self.mode.load(Ordering::Acquire),
-            accessed_ns: self.accessed_ns.load(Ordering::Acquire),
-            modified_ns: self.modified_ns.load(Ordering::Acquire),
-            changed_ns: self.changed_ns.load(Ordering::Acquire),
+            accessed_ns: times.accessed_ns,
+            modified_ns: times.modified_ns,
+            changed_ns: times.changed_ns,
         })
     }
 
@@ -1071,9 +1065,8 @@ impl VnodeOps for DevfsNode {
         }
         if let Some(mode) = attr.mode {
             self.mode.store(mode, Ordering::Release);
-            self.changed_ns
-                .store(clock::monotonic_ns(), Ordering::Release);
         }
+        self.times.update(attr);
         Ok(())
     }
 

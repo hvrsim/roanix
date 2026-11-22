@@ -229,7 +229,7 @@ impl VnodeOps for CgroupNode {
 
     fn setattr(&self, _vnode: &Vnode, attr: SetAttr) -> Result<()> {
         self.group.ensure_exists()?;
-        if attr.size.is_some() {
+        if attr.size.is_some() || attr.accessed_ns.is_some() || attr.modified_ns.is_some() {
             return Err(Error::Unsupported);
         }
         if let Some(mode) = attr.mode {

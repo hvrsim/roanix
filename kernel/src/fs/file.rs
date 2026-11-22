@@ -291,8 +291,8 @@ impl OpenFile {
     pub fn set_mode(&self, mode: u16) -> Result<()> {
         self.io_context()?;
         self.vnode().setattr(super::vnode::SetAttr {
-            size: None,
             mode: Some(mode),
+            ..Default::default()
         })
     }
 

@@ -10,6 +10,7 @@ const MAX_COMMAND_LINE: usize = 4096;
 #[unsafe(link_section = ".requests")]
 static REQUEST: ExecutableCmdlineRequest = ExecutableCmdlineRequest::new();
 
+/// The boot command line in fixed storage independent of the loader.
 struct CommandLine {
     bytes: [u8; MAX_COMMAND_LINE],
     length: usize,

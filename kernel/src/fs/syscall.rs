@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 use core::{mem::size_of, time::Duration};
 
 use crate::{
+    fs::vnode::FileTimes,
     fs::{
         self, IoctlContext, OpenFlags, PathAnchor, PollEvents, SeekFrom, Vnode, VnodeAttr,
         VnodeKind,
@@ -57,6 +58,9 @@ const AT_SYMLINK_FOLLOW: u64 = 0x400;
 const AT_NO_AUTOMOUNT: u64 = 0x800;
 const AT_EMPTY_PATH: u64 = 0x1000;
 const USER_DIRENT_SIZE: usize = 280;
+const NSEC_PER_SEC: i64 = 1_000_000_000;
+const UTIME_NOW: i64 = (1 << 30) - 1;
+const UTIME_OMIT: i64 = (1 << 30) - 2;
 
 const SEEK_SET: u64 = 0;
 const SEEK_CUR: u64 = 1;
@@ -71,9 +75,9 @@ struct UserStat {
     kind: u32,
     links: u64,
     size: u64,
-    accessed_ns: u64,
-    modified_ns: u64,
-    changed_ns: u64,
+    accessed_ns: i64,
+    modified_ns: i64,
+    changed_ns: i64,
     rdev: u64,
 }
 
@@ -774,6 +778,13 @@ crate::syscall_handler! {
 }
 
 crate::syscall_handler! {
+    syscall_file_utimensat(_frame, dirfd: i32 = 0, path: u64 = 1, times: u64 = 2, flags: u64 = 3) {
+        let process = current_process()?;
+        file_utimens_at(&process, dirfd, path, times, flags)
+    }
+}
+
+crate::syscall_handler! {
     syscall_file_linkat(
         _frame,
         source_dirfd: i32 = 0,
@@ -1084,11 +1095,88 @@ fn file_chmod_at(process: &Process, dirfd: i32, path: u64, mode: u64, flags: u64
     }
     vnode
         .setattr(fs::SetAttr {
-            size: None,
             mode: Some(mode as u16),
+            ..Default::default()
         })
         .map_err(map_fs_error)?;
     Ok(0)
+}
+
+/// Resolves a pathname or file descriptor and applies the requested timestamps.
+fn file_utimens_at(
+    process: &Process,
+    dirfd: i32,
+    path: u64,
+    times: u64,
+    flags: u64,
+) -> Result<u64> {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0
+        || (path == 0 && flags & AT_SYMLINK_NOFOLLOW != 0)
+    {
+        return Err(Errno::Invalid);
+    }
+
+    let now = FileTimes::now();
+    let (accessed_ns, modified_ns) = if times == 0 {
+        (Some(now), Some(now))
+    } else {
+        let mut bytes = [0; 32];
+        process
+            .address_space()
+            .read_user(VirtAddr::new(times), &mut bytes)
+            .map_err(map_memory_error)?;
+        let [accessed, modified] = bytes.as_chunks::<16>().0 else {
+            unreachable!("utimensat reads exactly two timespecs");
+        };
+        (
+            decode_timestamp(accessed, now)?,
+            decode_timestamp(modified, now)?,
+        )
+    };
+    if accessed_ns.is_none() && modified_ns.is_none() {
+        return Ok(0);
+    }
+
+    let vnode = if path == 0 {
+        let Some(Descriptor::File(file)) = process.descriptor(dirfd) else {
+            return Err(Errno::BadFileDescriptor);
+        };
+        file.vnode().clone()
+    } else {
+        let empty = if flags & AT_EMPTY_PATH != 0 {
+            EmptyPath::AllowVfs
+        } else {
+            EmptyPath::Reject
+        };
+        let AtPath::Vfs { base, path } = resolve_at_path(process, dirfd, path, empty)? else {
+            unreachable!("timestamp updates require a vnode");
+        };
+        lookup_at(&base, &path, flags & AT_SYMLINK_NOFOLLOW == 0)?
+    };
+    vnode
+        .setattr(fs::SetAttr {
+            accessed_ns,
+            modified_ns,
+            ..Default::default()
+        })
+        .map_err(map_fs_error)?;
+    Ok(0)
+}
+
+/// Decodes one signed ABI timespec and handles the two special nanosecond values.
+fn decode_timestamp(bytes: &[u8; 16], now: i64) -> Result<Option<i64>> {
+    let (seconds, nanos) = bytes.split_at(8);
+    let nanos = i64::from_ne_bytes(nanos.try_into().unwrap());
+    match nanos {
+        UTIME_NOW => Ok(Some(now)),
+        UTIME_OMIT => Ok(None),
+        0..NSEC_PER_SEC => {
+            let seconds = i64::from_ne_bytes(seconds.try_into().unwrap());
+            let value = i128::from(seconds) * i128::from(NSEC_PER_SEC) + i128::from(nanos);
+            i64::try_from(value).map(Some).map_err(|_| Errno::Overflow)
+        }
+        _ => Err(Errno::Invalid),
+    }
 }
 
 fn file_rename_at(

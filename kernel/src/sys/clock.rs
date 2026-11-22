@@ -1,7 +1,7 @@
 //! Monotonic timekeeping, CPU-local callouts, and tickless scheduler deadlines.
 //!
 //! Each CPU arms its one-shot timer for the earliest scheduler or sleep deadline.
-//! Calendar buckets retain full nanosecond deadlines; bucket width never rounds
+//! Calendar buckets retain full nanosecond deadlines. Bucket width never rounds
 //! expiration times. Queue changes and hardware writes hold the same IRQ lock.
 //! Wakeups run after releasing that lock to preserve scheduler lock ordering.
 
@@ -18,9 +18,10 @@ use crate::{
         sched,
         smp::{self, IrqSpinLock},
         sync::Once,
-        thread::Thread,
     },
 };
+
+use super::parking::{INLINE_WAITERS, assert_wait_context};
 
 // Timecounter conversion
 
@@ -28,7 +29,7 @@ const CLOCK_SCALE_MAX_SHIFT: u32 = 48;
 const NSEC_PER_SEC: u128 = 1_000_000_000;
 
 /// Fixed-point counter conversion using 128-bit intermediates and saturating results.
-/// The timekeeping multiplier is rounded to nearest; eventtimer conversion
+/// The timekeeping multiplier is rounded to nearest. Event timer conversion
 /// rounds upward so a requested delay never loses a counter cycle.
 #[derive(Copy, Clone)]
 pub(crate) struct ClockScale {
@@ -117,22 +118,22 @@ impl<'a> KeyAdapter<'a> for TimerAdapter {
 
 /// Exact calendar queue with ordered buckets and a tournament of bucket heads.
 ///
-/// Lookup is O(1); mutations cost O(log m + log BUCKETS) for bucket occupancy m.
+/// Lookup is O(1). Mutations cost O(log m + log BUCKETS) for bucket occupancy m.
 /// Full deadlines distinguish calendar turns, and insertion order breaks ties.
 /// Fixed storage avoids allocation and redistribution under the IRQ lock.
 struct CalendarQueue {
     buckets: [RBTree<TimerAdapter>; BUCKETS],
-    // Index 1 is the root; indices BUCKETS..2*BUCKETS are leaves.
-    // EMPTY marks a subtree without a timer; index 0 is unused.
+    // Index 1 is the root. Indices BUCKETS..2*BUCKETS are leaves.
+    // EMPTY marks a subtree without a timer. Index 0 is unused.
     winners: [usize; BUCKETS * 2],
-    // Valid only for nonempty buckets; keys are (deadline_ns, insertion_order).
+    // Nonempty buckets have keys of (deadline_ns, insertion_order).
     heads: [(u64, u64); BUCKETS],
     next_order: u64,
 }
 
-// SAFETY: queued timers stay pinned and live until removal; all link access
-// holds the owning CPU's clock lock. Targets are synchronized event/scheduler
-// wakeups, and migration-pinned waiters keep their storage live through dispatch.
+// SAFETY: queued timers stay pinned and live until removal. All link access
+// holds the owning CPU's clock lock. Migration-pinned waiters keep their
+// timeout events live through dispatch.
 unsafe impl Send for CalendarQueue {}
 
 impl CalendarQueue {
@@ -234,7 +235,8 @@ impl CalendarQueue {
         }
     }
 
-    fn pop_expired(&mut self, now_ns: u64) -> Option<TimerTarget> {
+    /// Unlinks the earliest due timer and returns its timeout event.
+    fn pop_expired(&mut self, now_ns: u64) -> Option<NonNull<Event>> {
         if self.next_deadline()? > now_ns {
             return None;
         }
@@ -243,9 +245,9 @@ impl CalendarQueue {
             .front_mut()
             .remove()
             .expect("clock: missing calendar head");
-        let target = timer.target;
+        let event = timer.event;
         self.update(bucket);
-        Some(target)
+        Some(event)
     }
 }
 
@@ -293,6 +295,7 @@ impl Deadlines {
         TimerUpdate::Program(next)
     }
 
+    /// Updates deadlines after dispatch and returns the next hardware deadline.
     fn finish_interrupt(&mut self, now: u64, callout: Option<u64>) -> Option<u64> {
         self.callout = callout;
         if self.scheduler.is_some_and(|deadline| deadline <= now) {
@@ -307,7 +310,7 @@ impl Deadlines {
 
 /// Computes a slice deadline anchored to the last runtime accounting point.
 /// Refresh IPIs must not grant extra runtime by restarting the remaining slice.
-/// An exhausted slice requests the earliest future interrupt; a due statclock
+/// An exhausted slice requests the earliest future interrupt. A due statclock
 /// deadline can still take precedence.
 pub(crate) fn scheduler_deadline(
     now: u64,
@@ -323,18 +326,20 @@ pub(crate) fn scheduler_deadline(
 static CLOCK_SETUP: Once<()> = Once::new();
 static CLOCKSOURCE: Once<RegisteredClockSource> = Once::new();
 static EVENT_TIMER: Once<&'static dyn EventTimer> = Once::new();
+/// Offset of an initialized wall clock and its discontinuity generation.
 struct RealtimeState {
-    offset_ns: u64,
+    offset_ns: Option<i128>,
     generation: u64,
 }
 
 // Publish the offset and discontinuity generation as one coherent sample.
 static REALTIME: IrqSpinLock<RealtimeState> = IrqSpinLock::new(RealtimeState {
-    offset_ns: 0,
+    offset_ns: None,
     generation: 0,
 });
 static REALTIME_CHANGED: Event = Event::new();
 
+/// Monotonic and realtime values sampled together under the realtime lock.
 #[derive(Clone, Copy)]
 pub(crate) struct ClockSnapshot {
     pub(crate) monotonic_ns: u64,
@@ -342,16 +347,19 @@ pub(crate) struct ClockSnapshot {
     pub(crate) realtime_generation: u64,
 }
 
+/// Samples both clocks for absolute-deadline waiters.
 pub(crate) fn clock_snapshot() -> ClockSnapshot {
     let realtime = REALTIME.lock();
     let monotonic_ns = monotonic_ns();
     ClockSnapshot {
         monotonic_ns,
-        realtime_ns: monotonic_ns.saturating_add(realtime.offset_ns),
+        realtime_ns: (i128::from(monotonic_ns) + realtime.offset_ns.unwrap_or(0))
+            .clamp(0, i128::from(u64::MAX)) as u64,
         realtime_generation: realtime.generation,
     }
 }
 
+/// Returns the notification source for changes to the realtime offset.
 pub(crate) fn realtime_changed() -> &'static Event {
     &REALTIME_CHANGED
 }
@@ -399,6 +407,7 @@ pub trait EventTimer: Sync {
     fn stop(&self);
 }
 
+/// The active counter, its boot epoch, and its cycle conversion scale.
 #[derive(Copy, Clone)]
 struct RegisteredClockSource {
     source: &'static dyn ClockSource,
@@ -429,51 +438,24 @@ struct Timer {
     deadline_ns: u64,
     order: u64,
     cpu_id: usize,
-    target: TimerTarget,
+    event: NonNull<Event>,
 }
 
-#[derive(Copy, Clone)]
-enum TimerTarget {
-    Event(NonNull<Event>),
-    Thread {
-        thread: NonNull<Thread>,
-        park_seq: u64,
-    },
-}
-
+/// Owns queued callouts and arbitrates the hardware deadline for one CPU.
 struct LocalClockState {
     deadlines: Deadlines,
     timers: CalendarQueue,
 }
 
 impl Timer {
-    const fn new(deadline_ns: u64, cpu_id: usize, target: TimerTarget) -> Self {
+    fn new(deadline_ns: u64, cpu_id: usize, event: &Event) -> Self {
         Self {
             link: RBTreeLink::new(),
             deadline_ns,
             order: 0,
             cpu_id,
-            target,
+            event: NonNull::from(event),
         }
-    }
-
-    fn for_event(deadline_ns: u64, cpu_id: usize, event: &Event) -> Self {
-        Self::new(
-            deadline_ns,
-            cpu_id,
-            TimerTarget::Event(NonNull::from(event)),
-        )
-    }
-
-    fn for_thread(deadline_ns: u64, cpu_id: usize, thread: *mut Thread, park_seq: u64) -> Self {
-        Self::new(
-            deadline_ns,
-            cpu_id,
-            TimerTarget::Thread {
-                thread: NonNull::new(thread).expect("clock: null sleep thread"),
-                park_seq,
-            },
-        )
     }
 }
 
@@ -492,10 +474,11 @@ impl LocalClockState {
         self.deadlines.set_callout(self.timers.next_deadline())
     }
 
-    fn take_expired(&mut self, now_ns: u64) -> Option<TimerTarget> {
+    fn take_expired(&mut self, now_ns: u64) -> Option<NonNull<Event>> {
         self.timers.pop_expired(now_ns)
     }
 
+    /// Cancels a stack-owned timer if the interrupt has yet to unlink it.
     fn remove_timer(&mut self, timer: &Timer) -> TimerUpdate {
         // SAFETY: cancellation verifies the owner CPU and the stack frame stays
         // pinned until this operation has completed under its clock lock.
@@ -549,13 +532,8 @@ pub fn register_event_timer(timer: &'static dyn EventTimer) {
 /// Starts local timer delivery on the current CPU.
 pub(crate) fn start_cpu() {
     CLOCK_SETUP.call_once(bootstrap_clocks);
-    // A fresh CPU has no deadlines; explicitly clear any firmware timer.
+    // Clear any firmware timer before the CPU gets its first deadline.
     apply_deadline(None);
-}
-
-/// Clears scheduler delivery on this CPU while preserving armed callouts.
-pub fn stop() {
-    with_local_clock(|local| local.deadlines.set_scheduler(0));
 }
 
 /// Busy-waits for the requested duration using the active local counter.
@@ -565,7 +543,9 @@ pub fn delay(duration: Duration) {
 
 /// Puts the current thread to sleep for at least the requested duration.
 pub fn sleep(duration: Duration) {
-    sleep_ns(duration_to_ns(duration));
+    if !duration.is_zero() {
+        wait_or_timeout(&[], duration);
+    }
 }
 
 /// Waits until `event` is notified or `duration` expires.
@@ -578,8 +558,8 @@ pub(crate) fn wait_timeout(event: &Event, duration: Duration) -> bool {
 /// Waits for any event or a timeout and returns the winning event index.
 pub(crate) fn wait_any_timeout(events: &[&Event], duration: Duration) -> Option<usize> {
     assert!(!events.is_empty(), "clock: timed wait requires an event");
-    if events.len() <= 8 {
-        let mut listeners = [events[0].listen(); 8];
+    if events.len() <= INLINE_WAITERS {
+        let mut listeners = [events[0].listen(); INLINE_WAITERS];
         for (listener, event) in listeners.iter_mut().zip(events) {
             *listener = event.listen();
         }
@@ -599,7 +579,12 @@ pub(crate) fn wait_listeners_timeout(
     duration: Duration,
 ) -> Option<usize> {
     assert!(!listeners.is_empty(), "clock: timed wait requires an event");
-    super::parking::wait::assert_wait_context();
+    wait_or_timeout(listeners, duration)
+}
+
+/// An empty listener set waits for the timeout alone.
+fn wait_or_timeout(listeners: &[EventListener<'_>], duration: Duration) -> Option<usize> {
+    assert_wait_context();
     let duration_ns = duration_to_ns(duration);
     if duration_ns == 0 {
         return listeners.iter().position(EventListener::notified);
@@ -616,7 +601,7 @@ pub(crate) fn wait_listeners_timeout(
     let cpu_id = arch::thiscpu().id;
     let now_ns = monotonic_ns();
     let timeout_event = core::pin::pin!(Event::new());
-    let mut timer = core::pin::pin!(Timer::for_event(
+    let mut timer = core::pin::pin!(Timer::new(
         now_ns.saturating_add(duration_ns),
         cpu_id,
         timeout_event.as_ref().get_ref(),
@@ -637,12 +622,13 @@ pub(crate) fn wait_listeners_timeout(
 /// Waits on `events` plus a trailing timeout event without heap allocation for
 /// the common small-set case.
 fn wait_with_timeout_event(listeners: &[EventListener<'_>], timeout: &Event) -> usize {
-    const INLINE: usize = 8;
-
-    if listeners.len() < INLINE {
-        let mut inline = [timeout.listen(); INLINE];
+    if listeners.is_empty() {
+        timeout.wait();
+        return 0;
+    }
+    if listeners.len() < INLINE_WAITERS {
+        let mut inline = [timeout.listen(); INLINE_WAITERS];
         inline[..listeners.len()].copy_from_slice(listeners);
-        inline[listeners.len()] = timeout.listen();
         return EventListener::wait_any(&inline[..listeners.len() + 1]);
     }
 
@@ -676,26 +662,40 @@ fn elapsed_ns(registered: &RegisteredClockSource) -> u64 {
     registered.scale.cycles_to_ns(elapsed)
 }
 
+/// Returns the smallest integral nanosecond interval covered by a counter tick.
+pub(crate) fn resolution_ns() -> u64 {
+    (NSEC_PER_SEC as u64).div_ceil(registered_clocksource().source.frequency_hz())
+}
+
 /// Returns wall-clock nanoseconds since the Unix epoch.
 ///
-/// Until a real-time clock driver calls [`set_realtime_offset`] this tracks
-/// [`monotonic_ns`], so callers get a consistent but epoch-less timeline
-/// rather than silently mislabelled monotonic time.
+/// Tracks elapsed time until a boot timestamp or explicit setting is available.
 #[inline]
 pub fn realtime_ns() -> u64 {
     clock_snapshot().realtime_ns
 }
 
-/// Returns whether wall-clock time has been established by a driver.
+/// Returns whether wall-clock time has been established.
 #[inline]
 pub fn realtime_is_set() -> bool {
-    REALTIME.lock().offset_ns != 0
+    REALTIME.lock().offset_ns.is_some()
 }
 
-/// Records the offset between the monotonic clock and the Unix epoch.
-pub fn set_realtime_offset(offset_ns: u64) {
+/// Uses the loader's Unix boot timestamp as the start of the monotonic timeline.
+pub(crate) fn init_realtime(boot_ns: u64) {
+    update_realtime_offset(|| i128::from(boot_ns));
+}
+
+/// Steps the wall clock without changing the monotonic timeline.
+pub(crate) fn set_realtime_ns(now_ns: u64) {
+    update_realtime_offset(|| i128::from(now_ns) - i128::from(monotonic_ns()));
+}
+
+/// Publishes the new offset and wakes realtime deadline users after unlocking.
+fn update_realtime_offset(offset: impl FnOnce() -> i128) {
     {
         let mut realtime = REALTIME.lock();
+        let offset_ns = Some(offset());
         if realtime.offset_ns == offset_ns {
             return;
         }
@@ -729,18 +729,9 @@ pub fn handle_local_timer_interrupt() {
         let Some(expired) = local_clock().lock().take_expired(now_ns) else {
             break;
         };
-        match expired {
-            TimerTarget::Event(event) => {
-                // SAFETY: the non-null pointer references the pinned timeout
-                // event, which remains alive until this signal completes.
-                unsafe { event.as_ref() }.signal();
-            }
-            TimerTarget::Thread { thread, park_seq } => {
-                // A stale sequence just means the sleeper was already woken by
-                // another path and this expiry lost the race, which is normal.
-                let _ = sched::wake(thread.as_ptr(), park_seq);
-            }
-        }
+        // SAFETY: the pointer references the pinned timeout event, which
+        // remains alive until this signal completes.
+        unsafe { expired.as_ref() }.signal();
     }
 
     with_local_clock(|local| {
@@ -773,49 +764,6 @@ fn delay_ns(ns: u64) {
     }
 }
 
-fn sleep_ns(ns: u64) {
-    if ns == 0 {
-        return;
-    }
-
-    assert!(
-        arch::irqstate() && !smp::in_interrupt_context(),
-        "clock: sleep requires thread context with interrupts enabled"
-    );
-    super::context::assert_sleepable("clock: sleep");
-
-    // Keep timer setup on one CPU so the queue owner, measured timebase,
-    // and programmed local deadline always match.
-    arch::irqset(false);
-
-    let current = sched::current_thread();
-    // SAFETY: the scheduler keeps the current thread allocation live while it
-    // is executing.
-    let current_ref = unsafe { &*current };
-    // Pin so the sleeper resumes on the CPU that owns its timer, keeping the
-    // removal below on the same queue the insertion used.
-    current_ref.pin_migration();
-    let park_seq = current_ref.prepare_park();
-    let cpu_id = arch::thiscpu().id;
-    let now_ns = monotonic_ns();
-    let mut timer = core::pin::pin!(Timer::for_thread(
-        now_ns.saturating_add(ns),
-        cpu_id,
-        current,
-        park_seq,
-    ));
-
-    with_local_clock(|local| local.insert_timer(timer.as_mut().get_mut()));
-
-    sched::park_current(current, park_seq);
-
-    // The timer normally fires and removes itself, but any other wake path
-    // would leave this stack-pinned node linked in the CPU's timer queue and
-    // dangling as soon as this frame returns.
-    remove_timer(timer.as_ref().get_ref());
-    current_ref.unpin_migration();
-}
-
 /// Unlinks `timer` from the queue it was inserted into, if still linked.
 fn remove_timer(timer: &Timer) {
     // Migration stays pinned until cancellation completes. Taking the lock
@@ -830,6 +778,7 @@ fn remove_timer(timer: &Timer) {
     });
 }
 
+/// Validates the registered clock devices before enabling per-CPU timers.
 fn bootstrap_clocks() {
     for cpu_id in 0..smp::cpu_count() {
         smp::core_local(cpu_id)
@@ -862,6 +811,7 @@ fn clock_for_cpu(cpu_id: usize) -> &'static IrqSpinLock<LocalClockState> {
         .state
 }
 
+/// Stops the timer or programs a delay within the device's supported range.
 fn apply_deadline(deadline_ns: Option<u64>) {
     let timer = event_timer();
     let Some(deadline_ns) = deadline_ns else {

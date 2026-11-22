@@ -17,7 +17,7 @@ use bitflags::bitflags;
 
 use crate::{
     mem::{IoSink, IoSource, ObjectKind, VmObject},
-    sys::sync::Mutex,
+    sys::{clock, smp::IrqSpinLock, sync::Mutex},
 };
 
 use super::error::{Error, Result};
@@ -126,12 +126,12 @@ pub struct VnodeAttr {
     pub links: u64,
     /// Unix-style permission and type-independent mode bits.
     pub mode: u16,
-    /// Monotonic access timestamp in nanoseconds.
-    pub accessed_ns: u64,
-    /// Monotonic content-modification timestamp in nanoseconds.
-    pub modified_ns: u64,
-    /// Monotonic metadata-change timestamp in nanoseconds.
-    pub changed_ns: u64,
+    /// Access timestamp in nanoseconds since the Unix epoch.
+    pub accessed_ns: i64,
+    /// Content modification timestamp in nanoseconds since the Unix epoch.
+    pub modified_ns: i64,
+    /// Metadata change timestamp in nanoseconds since the Unix epoch.
+    pub changed_ns: i64,
 }
 
 /// Optional metadata changes requested by the caller.
@@ -141,6 +141,69 @@ pub struct SetAttr {
     pub size: Option<u64>,
     /// New permission bits.
     pub mode: Option<u16>,
+    /// New access time in nanoseconds since the Unix epoch.
+    pub accessed_ns: Option<i64>,
+    /// New modification time in nanoseconds since the Unix epoch.
+    pub modified_ns: Option<i64>,
+}
+
+/// Timestamps for in-memory vnodes, published together when metadata changes.
+#[derive(Clone, Copy)]
+pub(super) struct Timestamps {
+    pub(super) accessed_ns: i64,
+    pub(super) modified_ns: i64,
+    pub(super) changed_ns: i64,
+}
+
+/// Serializes explicit timestamp changes with access and modification updates.
+pub(super) struct FileTimes(IrqSpinLock<Timestamps>);
+
+impl FileTimes {
+    pub(super) fn new() -> Self {
+        let now = Self::now();
+        Self(IrqSpinLock::new(Timestamps {
+            accessed_ns: now,
+            modified_ns: now,
+            changed_ns: now,
+        }))
+    }
+
+    pub(super) fn now() -> i64 {
+        i64::try_from(clock::realtime_ns()).unwrap_or(i64::MAX)
+    }
+
+    pub(super) fn snapshot(&self) -> Timestamps {
+        *self.0.lock()
+    }
+
+    pub(super) fn touch_accessed(&self) {
+        self.0.lock().accessed_ns = Self::now();
+    }
+
+    pub(super) fn touch_modified(&self) {
+        let mut times = self.0.lock();
+        let now = Self::now();
+        times.modified_ns = now;
+        times.changed_ns = now;
+    }
+
+    pub(super) fn update(&self, attr: SetAttr) {
+        if attr.mode.is_none() && attr.accessed_ns.is_none() && attr.modified_ns.is_none() {
+            return;
+        }
+        let mut times = self.0.lock();
+        if let Some(accessed) = attr.accessed_ns {
+            times.accessed_ns = accessed;
+        }
+        if let Some(modified) = attr.modified_ns {
+            times.modified_ns = modified;
+        }
+        times.changed_ns = Self::now();
+    }
+
+    pub(super) fn touch_changed(&self) {
+        self.0.lock().changed_ns = Self::now();
+    }
 }
 
 /// Caller metadata supplied to device-control operations.

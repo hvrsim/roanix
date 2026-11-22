@@ -7,7 +7,7 @@
 //! outright when its severity is below the current record level, so a filtered
 //! call costs one relaxed atomic load and never formats its arguments. A
 //! message that survives is rendered into a stack buffer and appended to the
-//! wait-free [`packet::Ring`], which is the authoritative history served to
+//! fixed-capacity [`packet::Ring`], which is the authoritative history served to
 //! `/dev/klog`. Only then, and only when the message also clears the separate
 //! console level, is a human-readable line pushed to the registered sinks.
 //!
@@ -15,9 +15,8 @@
 //! both complete and quiet: `dmesg` can show everything the kernel recorded
 //! while the serial console stays free for the user's shell.
 //!
-//! The panic path deliberately bypasses all of this. [`emergency`] formats on
-//! the stack and writes straight to the sinks so a crash still reports itself
-//! after locks have been force-released and other CPUs stopped.
+//! [`emergency`] formats on the stack and calls the published sinks directly
+//! during a panic. Normal console output is serialized one line at a time.
 //!
 
 pub mod dev;
@@ -26,7 +25,12 @@ pub mod packet;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
-use crate::sys::{clock, event::Event, smp::IrqSpinLock};
+use crate::sys::{
+    clock,
+    event::{Event, EventListener},
+    smp::IrqSpinLock,
+    sync::Once,
+};
 
 use packet::{Fetch, PacketBuffer, RecordData, Ring};
 
@@ -148,7 +152,7 @@ pub struct Stats {
     pub next_sequence: u64,
     /// Oldest sequence still resident in the ring.
     pub first_sequence: u64,
-    /// Records evicted before any reader consumed them.
+    /// Sequences outside the physical retention window.
     pub overwritten: u64,
     /// Records whose message text did not fit in a slot.
     pub truncated: u64,
@@ -164,22 +168,13 @@ pub struct Stats {
     pub reserved: [u8; 6],
 }
 
-/// Failure returned while reading kernel log packets.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum ReadError {
-    /// A nonblocking read found no published records.
-    WouldBlock,
-    /// The output buffer cannot hold a single packet.
-    BufferTooSmall,
-    /// A signal became pending while waiting for a record.
-    Interrupted,
-}
-
+/// The kernel adapter for the Rust log facade.
 struct Bridge;
 
 static BRIDGE: Bridge = Bridge;
 static RING: Ring = Ring::new();
-static SINKS: IrqSpinLock<[Option<Sink>; MAX_SINKS]> = IrqSpinLock::new([None; MAX_SINKS]);
+static SINKS: [Once<Sink>; MAX_SINKS] = [const { Once::new() }; MAX_SINKS];
+static CONSOLE_OUTPUT: IrqSpinLock<()> = IrqSpinLock::new(());
 static RECORD_LEVEL: AtomicU8 = AtomicU8::new(DEFAULT_RECORD_LEVEL as u8);
 static CONSOLE_LEVEL: AtomicU8 = AtomicU8::new(DEFAULT_CONSOLE_LEVEL as u8);
 static VISIBLE_FLOOR: AtomicU64 = AtomicU64::new(0);
@@ -295,18 +290,19 @@ pub fn set_console_level(level: Level) -> Level {
 /// Producers are untouched: the floor only moves the point at which readers
 /// start, so clearing can never race with a record being published.
 pub fn clear() {
-    VISIBLE_FLOOR.store(RING.next_sequence(), Ordering::Release);
-    ARRIVAL.signal();
+    VISIBLE_FLOOR.fetch_max(RING.next_sequence(), Ordering::AcqRel);
+    ARRIVAL.wake_all();
 }
 
 /// Returns a snapshot of ring occupancy and the active filters.
 pub fn stats() -> Stats {
+    let visible_floor = VISIBLE_FLOOR.load(Ordering::Acquire);
     let next_sequence = RING.next_sequence();
-    let first_sequence = first_sequence();
+    let overwritten = next_sequence.saturating_sub(packet::RING_SLOTS as u64);
     Stats {
         next_sequence,
-        first_sequence,
-        overwritten: next_sequence.saturating_sub(packet::RING_SLOTS as u64),
+        first_sequence: overwritten.max(visible_floor),
+        overwritten,
         truncated: RING.truncated(),
         slots: packet::RING_SLOTS as u32,
         slot_payload: packet::PAYLOAD_CAPACITY as u32,
@@ -329,23 +325,26 @@ pub fn next_sequence() -> u64 {
     RING.next_sequence()
 }
 
-/// Returns the event signalled whenever a record is published.
+/// Returns the event notified when publication or a cursor change may unblock readers.
 #[inline]
 pub fn arrival_event() -> &'static Event {
     &ARRIVAL
 }
 
-/// Registers a console sink and replays the recorded backlog into it.
+/// Registers a permanent console sink and replays the recorded backlog into it.
+///
+/// Sinks may run in interrupt or panic context, including with local interrupts
+/// masked. They must avoid blocking or reentering the logging system.
 ///
 /// Replay is what makes late console attachment useful: a UART that only comes
 /// up after memory management still prints everything that happened first.
 pub fn register_sink(sink: Sink) {
     {
-        let mut sinks = SINKS.lock();
-        let Some(slot) = sinks.iter_mut().find(|slot| slot.is_none()) else {
+        let _output = CONSOLE_OUTPUT.lock();
+        let Some(slot) = SINKS.iter().find(|slot| slot.get().is_none()) else {
             return;
         };
-        *slot = Some(sink);
+        slot.call_once(|| sink);
     }
 
     let threshold = console_level();
@@ -354,10 +353,11 @@ pub fn register_sink(sink: Sink) {
     let end = RING.next_sequence();
     while sequence < end {
         match RING.fetch(sequence, &mut buffer) {
-            Fetch::Ready(_) => {
+            Fetch::Ready => {
                 if Level::from_raw(buffer.header().level) <= threshold {
                     let mut line = TextBuffer::<CONSOLE_LINE_CAPACITY>::new();
                     render(&buffer, Style::CONSOLE, &mut line);
+                    let _output = CONSOLE_OUTPUT.lock();
                     sink(line.as_slice());
                 }
                 sequence += 1;
@@ -366,18 +366,6 @@ pub fn register_sink(sink: Sink) {
             Fetch::Lost(resume) => sequence = resume.max(sequence + 1),
         }
     }
-}
-
-/// Removes the first registered sink matching `sink`.
-pub fn unregister_sink(sink: Sink) -> bool {
-    let mut sinks = SINKS.lock();
-    for slot in sinks.iter_mut() {
-        if slot.is_some_and(|registered| core::ptr::fn_addr_eq(registered, sink)) {
-            *slot = None;
-            return true;
-        }
-    }
-    false
 }
 
 /// Records one message and mirrors it to the console when it passes the
@@ -404,79 +392,51 @@ pub fn emit(level: Level, subsystem: &str, file: &str, line: u32, message: &[u8]
     };
 
     RING.append(&record);
+    ARRIVAL.wake_all();
 
     if level <= console_level() {
         let mut line = TextBuffer::<CONSOLE_LINE_CAPACITY>::new();
         render_fields(&record, Style::CONSOLE, &mut line);
         write_to_sinks(line.as_slice());
     }
-
-    ARRIVAL.signal();
 }
 
-/// Copies the next published packet at or after `*cursor` into `buffer`.
-///
-/// Advances `*cursor` past the record it returned. A cursor that has fallen out
-/// of the ring is snapped forward to the oldest surviving record rather than
-/// failing, so a slow reader loses history but never its place in the stream.
-///
-/// A blocking wait is abandoned when a signal becomes pending, so a program
-/// following the log can always be interrupted from its terminal.
-pub fn next_packet(
-    cursor: &mut u64,
-    buffer: &mut PacketBuffer,
-    nonblocking: bool,
-) -> Result<(), ReadError> {
-    loop {
-        *cursor = (*cursor).max(first_sequence());
-        let observed = RING.next_sequence();
+/// Copies the next published packet and updates the caller's read position.
+fn next_packet(cursor: &mut u64, buffer: &mut PacketBuffer) -> bool {
+    *cursor = (*cursor).max(first_sequence());
+    let end = RING.next_sequence();
 
-        while *cursor < observed {
-            match RING.fetch(*cursor, buffer) {
-                Fetch::Ready(_) => {
-                    *cursor += 1;
-                    return Ok(());
-                }
-                Fetch::Pending => break,
-                Fetch::Lost(resume) => *cursor = resume.max(*cursor + 1),
+    while *cursor < end {
+        match RING.fetch(*cursor, buffer) {
+            Fetch::Ready => {
+                *cursor += 1;
+                return true;
             }
-        }
-
-        if nonblocking {
-            return Err(ReadError::WouldBlock);
-        }
-
-        let process = crate::proc::current();
-        if let Some(process) = process.as_ref()
-            && process.prepare_interrupt_wait()
-        {
-            return Err(ReadError::Interrupted);
-        }
-
-        // Clearing the arrival flag can race with another reader clearing it
-        // after a producer set it. Re-signalling whenever the ring moved since
-        // the scan keeps that race from parking a reader on a record that has
-        // already been written.
-        ARRIVAL.reset();
-        if RING.next_sequence() != observed {
-            ARRIVAL.signal();
-            continue;
-        }
-
-        match process.as_ref() {
-            Some(process) => {
-                if Event::wait_any(&[&ARRIVAL, process.interrupt_event()]) == 1 {
-                    return Err(ReadError::Interrupted);
-                }
-            }
-            None => ARRIVAL.wait(),
+            Fetch::Pending => break,
+            Fetch::Lost(resume) => *cursor = resume.max(*cursor + 1),
         }
     }
+
+    false
 }
 
-/// Returns whether a reader positioned at `cursor` has data waiting.
-pub fn has_packets(cursor: u64) -> bool {
-    cursor.max(first_sequence()) < RING.next_sequence()
+/// Waits on a notification captured before scanning the ring. A pending process
+/// signal interrupts the wait.
+fn wait_for_arrival(arrival: EventListener<'_>) -> crate::fs::Result<()> {
+    if let Some(process) = crate::proc::current() {
+        let interrupt = process.interrupt_event().listen();
+        if process.prepare_interrupt_wait() || EventListener::wait_any(&[arrival, interrupt]) == 1 {
+            return Err(crate::fs::Error::Interrupted);
+        }
+    } else {
+        arrival.wait();
+    }
+    Ok(())
+}
+
+/// Returns whether a reader positioned at `cursor` has a published packet.
+fn has_packets(mut cursor: u64) -> bool {
+    next_packet(&mut cursor, &mut PacketBuffer::new())
 }
 
 /// Records a message submitted by userspace through `/dev/kmsg`.
@@ -494,11 +454,13 @@ pub fn append_userspace(level: Level, bytes: &[u8]) {
     }
 }
 
-/// Writes one preformatted line to every registered sink.
-pub(crate) fn write_to_sinks(line: &[u8]) {
-    let sinks = SINKS.lock();
-    for sink in sinks.iter().flatten() {
-        sink(line);
+/// Writes a normal console line with serialization across CPUs.
+fn write_to_sinks(line: &[u8]) {
+    let _output = CONSOLE_OUTPUT.lock();
+    if !PANIC_MODE.load(Ordering::Acquire) {
+        for sink in SINKS.iter().filter_map(Once::get) {
+            sink(line);
+        }
     }
 }
 
@@ -512,14 +474,16 @@ pub(crate) fn enter_panic_mode() {
 
 /// Formats and writes a panic-time line straight to the console sinks.
 ///
-/// The message also enters the ring so a debugger attached to `/dev/klog` on
-/// another machine sees the same report the console printed.
+/// The message also enters the ring when its slot is available for a debugger
+/// to inspect.
 pub(crate) fn emergency(args: fmt::Arguments<'_>) {
     let mut line = TextBuffer::<CONSOLE_LINE_CAPACITY>::new();
     let _ = writeln!(&mut line, "{args}");
-    write_to_sinks(line.as_slice());
-
     let text = line.as_slice();
+    for sink in SINKS.iter().filter_map(Once::get) {
+        sink(text);
+    }
+
     let text = text.strip_suffix(b"\n").unwrap_or(text);
     let (cpu, thread) = origin();
     RING.append(&RecordData {
@@ -535,20 +499,7 @@ pub(crate) fn emergency(args: fmt::Arguments<'_>) {
     });
 }
 
-/// Releases the console sink registry after a panic stopped every other CPU.
-///
-/// # Safety
-///
-/// Only valid once the caller has stopped all other CPUs or accepts that a
-/// previous lock owner will never resume.
-pub(crate) unsafe fn force_unlock_for_panic() {
-    if SINKS.is_locked() {
-        // SAFETY: upheld by this function's panic-only caller contract.
-        unsafe { SINKS.force_unlock() };
-    }
-}
-
-/// Rendering options for one log line.
+/// Formatting options shared by console and text-device output.
 #[derive(Copy, Clone)]
 struct Style {
     /// Emit SGR escape sequences.

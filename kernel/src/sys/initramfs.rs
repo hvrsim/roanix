@@ -1,8 +1,12 @@
 //!
 //! # Initial RAM Filesystem
 //!
-//! Access to and extraction of the userspace archive loaded as a Limine module.
+//! Limine supplies the archive before memory initialization. Boot drivers can
+//! read its regular files directly. The scheduled init thread later imports
+//! the archive into the bootstrap filesystem before starting userspace.
 //!
+//! Import is a boot-only operation. An import error aborts initialization.
+//! Earlier entries may already have been materialized when the error occurs.
 
 use alloc::{
     boxed::Box,
@@ -16,7 +20,7 @@ use log::{debug, error, info};
 
 use crate::fs::{
     self,
-    vfs::{self as vfs_mod, PathAnchor},
+    vfs::{self, PathAnchor},
 };
 
 const TAR_BLOCK_SIZE: usize = 512;
@@ -84,6 +88,7 @@ impl fmt::Display for Error {
 
 type Result<T> = core::result::Result<T, Error>;
 
+/// Contents and type of one validated archive member.
 enum EntryKind<'a> {
     Regular(&'a [u8]),
     Directory,
@@ -91,12 +96,14 @@ enum EntryKind<'a> {
     HardLink(String),
 }
 
+/// One member and its path relative to the archive root.
 struct Entry<'a> {
     path: String,
     mode: u16,
     kind: EntryKind<'a>,
 }
 
+/// Forward parser over the bootloader-owned archive bytes.
 struct TarArchive<'a> {
     bytes: &'a [u8],
     offset: usize,
@@ -112,6 +119,7 @@ impl<'a> TarArchive<'a> {
         }
     }
 
+    /// Parses one member or validates the end-of-archive blocks.
     fn next(&mut self) -> Result<Option<Entry<'a>>> {
         if self.finished {
             return Ok(None);
@@ -170,8 +178,7 @@ impl<'a> TarArchive<'a> {
             header_field(&header[TAR_PREFIX_RANGE])?,
             header_field(&header[TAR_NAME_RANGE])?,
         )?;
-        let mode = u16::try_from(parse_octal(&header[TAR_MODE_RANGE])? & 0o7777)
-            .map_err(|_| Error::InvalidNumber)?;
+        let mode = (parse_octal(&header[TAR_MODE_RANGE])? & 0o7777) as u16;
         let size = usize::try_from(parse_octal(&header[TAR_SIZE_RANGE])?)
             .map_err(|_| Error::InvalidNumber)?;
         let data_end = header_end.checked_add(size).ok_or(Error::Truncated)?;
@@ -190,7 +197,7 @@ impl<'a> TarArchive<'a> {
 
         let kind = match header[TAR_TYPE_OFFSET] {
             0 | b'0' => EntryKind::Regular(data),
-            b'1' => EntryKind::HardLink(parse_link_path(header_field(&header[TAR_LINK_RANGE])?)?),
+            b'1' => EntryKind::HardLink(normalize_path(header_field(&header[TAR_LINK_RANGE])?)?),
             b'2' => EntryKind::Symlink(parse_symlink_target(header_field(
                 &header[TAR_LINK_RANGE],
             )?)?),
@@ -204,7 +211,7 @@ impl<'a> TarArchive<'a> {
 
 /// Iterator over regular files in the Limine initramfs.
 ///
-/// Archive parsing remains private to this module; callers only see validated
+/// The iterator exposes only validated
 /// archive paths and their payload bytes.
 pub(crate) struct RegularFileIter<'a> {
     archive: TarArchive<'a>,
@@ -255,18 +262,20 @@ pub(crate) fn regular_files() -> Option<RegularFileIter<'static>> {
 }
 
 /// Imports the Limine initramfs into the mounted root filesystem.
+/// Import runs during boot, before userspace starts. An error may leave a
+/// partially populated filesystem and is treated as a boot failure.
 pub(crate) fn populate() -> Result<usize> {
     let Some(bytes) = archive() else {
         return Ok(0);
     };
 
-    let root = vfs_mod::root_anchor().map_err(Error::from)?;
+    let root = vfs::root_anchor().map_err(Error::from)?;
 
     let mut archive = TarArchive::new(bytes);
     let mut imported = BTreeSet::new();
     // Anchors for directories whose VFS identity is already resolved. A
     // typical initramfs has thousands of files sharing a few hundred parent
-    // directories, so caching turns per-entry path walks into a hash lookup.
+    // directories, so caching avoids most per-entry VFS path walks.
     let mut dir_cache: BTreeMap<Box<str>, PathAnchor> = BTreeMap::new();
     dir_cache.insert(Box::from("/"), root.clone());
     let mut pending_links = Vec::new();
@@ -282,14 +291,14 @@ pub(crate) fn populate() -> Result<usize> {
         match entry.kind {
             EntryKind::Regular(data) => {
                 let (dir_anchor, name) = cached_parent(&root, &mut dir_cache, &absolute)?;
-                let vnode = vfs_mod::create_file_at(&dir_anchor, name.as_bytes(), entry.mode)?;
+                let vnode = vfs::create_file_at(&dir_anchor, name.as_bytes(), entry.mode)?;
                 write_all(&vnode, data)?;
             }
             EntryKind::Directory => {
                 let (dir_anchor, name) = cached_parent(&root, &mut dir_cache, &absolute)?;
-                match vfs_mod::create_dir_at(&dir_anchor, name.as_bytes(), entry.mode) {
+                match vfs::create_dir_at(&dir_anchor, name.as_bytes(), entry.mode) {
                     Ok(_) | Err(fs::Error::AlreadyExists) => {
-                        let anchor = vfs_mod::resolve_at(&root, absolute.as_bytes(), true)?;
+                        let anchor = vfs::resolve_at(&root, absolute.as_bytes(), true)?;
                         dir_cache.insert(Box::from(absolute.as_str()), anchor);
                     }
                     Err(error) => return Err(error.into()),
@@ -297,7 +306,7 @@ pub(crate) fn populate() -> Result<usize> {
             }
             EntryKind::Symlink(target) => {
                 let (dir_anchor, name) = cached_parent(&root, &mut dir_cache, &absolute)?;
-                vfs_mod::symlink_at(target.as_bytes(), &dir_anchor, name.as_bytes())?;
+                vfs::symlink_at(target.as_bytes(), &dir_anchor, name.as_bytes())?;
             }
             EntryKind::HardLink(target) => {
                 pending_links.push((absolute_path(&target), absolute));
@@ -313,28 +322,15 @@ pub(crate) fn populate() -> Result<usize> {
 
 /// Splits `path` into a resolved parent anchor and final component name.
 ///
-/// Walks only uncached prefix components; once a cached anchor covers the
+/// Walks only uncached prefix components. When a cached anchor covers the
 /// parent, no VFS lookup is performed at all.
 fn cached_parent<'a>(
     root: &PathAnchor,
     cache: &mut BTreeMap<Box<str>, PathAnchor>,
     path: &'a str,
 ) -> Result<(PathAnchor, &'a str)> {
-    // A leading slash means the parent is the root; map "" to "/".
-    let parent = if path.starts_with('/') {
-        match path.rsplit_once('/') {
-            Some(("", _)) => "/",
-            Some((parent, _)) => parent,
-            None => "/",
-        }
-    } else {
-        match path.rsplit_once('/') {
-            Some((parent, _)) => parent,
-            None => "/",
-        }
-    };
-
-    let name = path.rsplit_once('/').map(|(_, n)| n).unwrap_or(path);
+    let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let parent = if parent.is_empty() { "/" } else { parent };
 
     if let Some(anchor) = cache.get(parent) {
         return Ok((anchor.clone(), name));
@@ -342,14 +338,17 @@ fn cached_parent<'a>(
 
     // Walk components from the root, caching each newly seen directory.
     let mut current = String::new();
-    for component in parent.split('/') {
+    for component in parent.trim_start_matches('/').split('/') {
         current.push('/');
         current.push_str(component);
         if !cache.contains_key(current.as_str()) {
-            let anchor = vfs_mod::resolve_at(root, current.as_bytes(), true).or_else(|_| {
-                vfs_mod::create_dir_at(root, current.as_bytes(), 0o755)?;
-                vfs_mod::resolve_at(root, current.as_bytes(), true)
-            })?;
+            let anchor = match vfs::resolve_at(root, current.as_bytes(), true) {
+                Err(fs::Error::NotFound) => {
+                    vfs::create_dir_at(root, current.as_bytes(), 0o755)?;
+                    vfs::resolve_at(root, current.as_bytes(), true)?
+                }
+                result => result?,
+            };
             cache.insert(Box::from(current.as_str()), anchor);
         }
     }
@@ -378,6 +377,7 @@ fn header_field(field: &[u8]) -> Result<&str> {
     str::from_utf8(&field[..end]).map_err(|_| Error::InvalidPath)
 }
 
+/// Parses a NUL- or space-padded USTAR number with overflow checking.
 fn parse_octal(field: &[u8]) -> Result<u64> {
     if field.first().is_some_and(|byte| byte & 0x80 != 0) {
         return Err(Error::InvalidNumber);
@@ -403,6 +403,7 @@ fn parse_octal(field: &[u8]) -> Result<u64> {
     Ok(value)
 }
 
+/// Combines the USTAR prefix and name before validating the resulting path.
 fn parse_entry_path(prefix: &str, name: &str) -> Result<String> {
     if name.is_empty() {
         return Err(Error::InvalidPath);
@@ -417,10 +418,7 @@ fn parse_entry_path(prefix: &str, name: &str) -> Result<String> {
     normalize_path(&path)
 }
 
-fn parse_link_path(target: &str) -> Result<String> {
-    normalize_path(target)
-}
-
+/// Retains a nonempty target with the archive's original link semantics.
 fn parse_symlink_target(target: &str) -> Result<String> {
     if target.is_empty() || target.as_bytes().contains(&0) {
         return Err(Error::InvalidPath);
@@ -428,6 +426,7 @@ fn parse_symlink_target(target: &str) -> Result<String> {
     Ok(String::from(target))
 }
 
+/// Validates a relative archive path and strips trailing separators.
 fn normalize_path(path: &str) -> Result<String> {
     if path.is_empty() || path.starts_with('/') || path.as_bytes().contains(&0) {
         return Err(Error::InvalidPath);
@@ -438,17 +437,13 @@ fn normalize_path(path: &str) -> Result<String> {
         return Err(Error::InvalidPath);
     }
 
-    let mut normalized = String::with_capacity(path.len());
-    for component in path.split('/') {
-        if component.is_empty() || component == "." || component == ".." {
-            return Err(Error::InvalidPath);
-        }
-        if !normalized.is_empty() {
-            normalized.push('/');
-        }
-        normalized.push_str(component);
+    if path
+        .split('/')
+        .any(|component| matches!(component, "" | "." | ".."))
+    {
+        return Err(Error::InvalidPath);
     }
-    Ok(normalized)
+    Ok(String::from(path))
 }
 
 fn absolute_path(path: &str) -> String {
@@ -458,6 +453,7 @@ fn absolute_path(path: &str) -> String {
     absolute
 }
 
+/// Writes the full member payload, including when the filesystem writes short.
 fn write_all(vnode: &fs::Vnode, mut data: &[u8]) -> Result<()> {
     let mut offset = 0u64;
     while !data.is_empty() {
@@ -473,6 +469,8 @@ fn write_all(vnode: &fs::Vnode, mut data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Resolves forward references and fails when a pass makes no progress.
+/// Resolves link chains in passes, failing if a pass cannot make progress.
 fn resolve_hard_links(mut pending: Vec<(String, String)>) -> Result<()> {
     while !pending.is_empty() {
         let mut unresolved = Vec::new();

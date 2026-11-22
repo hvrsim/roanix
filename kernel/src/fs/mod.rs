@@ -135,7 +135,7 @@ fn runtime_tmpfs(mode: u16) -> Result<FileSystemRef> {
     let filesystem: FileSystemRef = tmpfs::Tmpfs::new()?;
     filesystem.root().setattr(SetAttr {
         mode: Some(mode),
-        size: None,
+        ..Default::default()
     })?;
     Ok(filesystem)
 }

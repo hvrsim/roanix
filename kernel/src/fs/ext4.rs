@@ -90,9 +90,9 @@ struct Inode {
     mode: u16,
     size: u64,
     links: u16,
-    accessed_ns: u64,
-    modified_ns: u64,
-    changed_ns: u64,
+    accessed_ns: i64,
+    modified_ns: i64,
+    changed_ns: i64,
     extents: Vec<Extent>,
     inline_symlink: Option<Box<[u8]>>,
 }
@@ -886,8 +886,8 @@ fn mode_kind(mode: u16) -> Result<VnodeKind> {
     }
 }
 
-fn seconds_ns(seconds: u32) -> u64 {
-    u64::from(seconds).saturating_mul(1_000_000_000)
+fn seconds_ns(seconds: u32) -> i64 {
+    i64::from(seconds).saturating_mul(1_000_000_000)
 }
 
 fn read_exact(device: &BlockDevice, offset: u64, bytes: &mut [u8]) -> Result<()> {

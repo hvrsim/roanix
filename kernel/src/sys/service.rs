@@ -1,7 +1,7 @@
 //! Preallocated, coalescing requests serviced by a dedicated schedulable thread.
 //!
-//! A request is a hint to inspect authoritative device state, not a completion
-//! count. Requests made during a callback cause another pass. Closing admission
+//! A request asks the worker to inspect authoritative device state.
+//! Requests made during a callback cause another pass. Closing admission
 //! and requesting the final drain happen under the same IRQ-safe lock.
 
 use alloc::sync::Arc;
@@ -23,6 +23,7 @@ pub struct Budget {
 }
 
 impl Budget {
+    /// Starts a fresh item and time budget for one pass.
     pub(crate) fn new() -> Self {
         Self {
             remaining: ITEMS_PER_PASS,
@@ -40,12 +41,14 @@ impl Budget {
     }
 }
 
+/// IRQ-safe admission state and the sole parked worker.
 struct State {
     pending: bool,
     stopping: bool,
     waiter: Option<Wake>,
 }
 
+/// A worker and the park sequence claimed by a request or shutdown.
 struct Wake {
     thread: *mut Thread,
     sequence: u64,
@@ -62,6 +65,7 @@ impl Wake {
     }
 }
 
+/// Shared admission, completion, and measurements for one service.
 struct Inner {
     state: IrqSpinLock<State>,
     finished: Event,
@@ -93,6 +97,7 @@ impl Service {
         Self::start(callback, None)
     }
 
+    /// Starts a worker that owns the callback through its final drain and destruction.
     fn start(
         mut callback: impl FnMut(&mut Budget) -> bool + Send + 'static,
         priority: Option<u8>,
@@ -188,7 +193,7 @@ impl Service {
         );
     }
 
-    /// Closes admission, performs a final drain, and joins the callback thread.
+    /// Closes admission and waits until the final drain and callback destruction.
     /// Quiesce external producers first. Safe to call concurrently or repeatedly.
     pub fn shutdown(&self) {
         context::assert_sleepable("service: shutdown");

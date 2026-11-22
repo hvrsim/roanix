@@ -16,7 +16,6 @@ pub mod klog;
 pub mod lockdep;
 pub mod panic;
 mod parking;
-mod power;
 pub mod random;
 pub mod sched;
 pub mod service;

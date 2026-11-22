@@ -3,11 +3,16 @@
 //!
 //! Kernel thread storage and bootstrap helpers used by the scheduler.
 //!
+//! The scheduler publishes records to the run queues after initializing their
+//! stacks and trap frames. The exit path defers reclamation until the thread
+//! has switched stacks. Counted lifetime tokens let other kernel code track
+//! owners while the reaper revokes access to the underlying thread record.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     mem::size_of,
-    sync::atomic::{AtomicI8, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+    ptr::NonNull,
+    sync::atomic::{AtomicI8, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering},
 };
 
 use crate::{
@@ -16,6 +21,10 @@ use crate::{
     proc::Process,
     sys::{smp::IrqSpinLock, sync::Mutex},
 };
+#[cfg(target_arch = "x86_64")]
+use core::cell::UnsafeCell;
+
+use super::sched::SchedulingState;
 use bitflags::bitflags;
 use intrusive_collections::{LinkedListLink, UnsafeRef, intrusive_adapter};
 
@@ -74,9 +83,6 @@ bitflags! {
         /// Excludes the thread from scheduler load accounting.
         const NOLOAD = 1 << 1;
 
-        /// Remembers that the thread consumed its timeslice.
-        const SLICEEND = 1 << 2;
-
         /// Prevents the thread from migrating to another CPU.
         const NO_MIGRATE = 1 << 3;
     }
@@ -88,7 +94,7 @@ pub(crate) struct ThreadLifetime {
     thread: IrqSpinLock<*mut Thread>,
 }
 
-// SAFETY: all pointer access is scoped under `thread`; the reaper clears it
+// SAFETY: all pointer access is scoped under `thread`. The reaper clears it
 // under the same lock before freeing the TCB. Scheduler CPU locks protect state.
 unsafe impl Send for ThreadLifetime {}
 // SAFETY: the same scoped-access protocol applies to shared tokens.
@@ -119,6 +125,7 @@ impl Drop for ThreadLifetime {
 // their Arc drops never perform the token's final allocation destruction.
 static RETIRED_LIFETIMES: Mutex<Vec<Arc<ThreadLifetime>>> = Mutex::new(Vec::new());
 
+/// Reclaims retired tokens after their final external users release them.
 pub(crate) fn reap_thread_lifetimes() {
     RETIRED_LIFETIMES
         .lock()
@@ -142,52 +149,21 @@ pub(crate) struct Thread {
     /// Stable, revocable identity for priority-inheritance references.
     pub(crate) lifetime: Arc<ThreadLifetime>,
 
-    /// Current lifecycle state.
-    pub(crate) state: ThreadState,
-
     /// Scheduler class that determines queueing behavior.
     pub(crate) class: ThreadClass,
 
-    /// Miscellaneous scheduler flags.
-    pub(crate) flags: ThreadFlags,
+    /// Fixed scheduling properties assigned at thread creation.
+    flags: ThreadFlags,
 
-    /// Whether the thread is permanently bound to its creation CPU.
-    ///
-    /// This mirrors [`ThreadFlags::NO_MIGRATE`] in an immutable field so that
-    /// migration decisions can read it without the owning CPU's lock, while
-    /// `flags` keeps changing for transient bits such as
-    /// [`ThreadFlags::SLICEEND`].
-    no_migrate: bool,
+    /// Run-queue and accounting state accessed only by the scheduler.
+    pub(super) scheduling: SchedulingState,
 
-    /// Active priority used for run-queue placement.
-    pub(crate) priority: u8,
+    /// Active priority, also sampled by waiters without the CPU lock.
+    priority: AtomicU8,
 
-    /// Baseline priority before temporary adjustments.
-    pub(crate) base_priority: u8,
-
-    /// Nominal interrupt-thread priority restored after voluntary sleep.
-    pub(crate) ithread_base_priority: u8,
-
-    /// Best priority currently lent by blocked lock waiters, or `u8::MAX`.
-    ///
-    /// Priority inheritance keeps a low-priority lock holder from being
-    /// preempted indefinitely while a high-priority thread waits behind it.
-    pub(crate) lent_priority: u8,
-
-    /// Number of active priority boosts held against this thread.
-    ///
-    /// A thread can hold several contended locks at once, so the boost is only
-    /// dropped when the last lender goes away. Until then the lent priority is
-    /// held at the best value seen, which over-boosts slightly rather than
-    /// losing a boost.
-    pub(crate) boost_count: u32,
-
-    /// Debug ownership records; this raw lock never uses sleeping primitives.
+    /// Debug ownership records protected by an IRQ spinlock.
     #[cfg(debug_assertions)]
     pub(crate) held_locks: IrqSpinLock<crate::sys::lockdep::HeldLocks>,
-
-    /// User-visible priority computed from interactivity and nice value.
-    pub(crate) user_priority: u8,
 
     /// Nice value in the traditional `[-20, 19]` range.
     ///
@@ -201,34 +177,13 @@ pub(crate) struct Thread {
     /// it is published atomically.
     cpu: AtomicUsize,
 
-    /// Run-queue bucket index currently holding the thread.
-    pub(crate) rqindex: u8,
-
-    /// Nanoseconds consumed in the current slice.
-    pub(crate) slice_ns: u64,
-
-    /// Start of the current CPU-usage decay window.
-    pub(crate) cpu_window_start_ns: u64,
-
-    /// Last point where CPU usage accounting was refreshed.
-    pub(crate) cpu_last_update_ns: u64,
+    /// Allowed CPUs for user scheduling. `None` permits every online CPU.
+    affinity: IrqSpinLock<Option<Arc<[u8]>>>,
 
     /// Last point where running-time and slice accounting was refreshed.
     ///
     /// Wake-affinity reads this without the owning CPU's scheduler lock.
     last_run_ns: AtomicU64,
-
-    /// Start of the current voluntary sleep, or `0` while not blocked.
-    pub(crate) sleep_start_ns: u64,
-
-    /// Accumulated sleep time used by interactivity heuristics.
-    pub(crate) slptime_ns: u64,
-
-    /// Accumulated runtime used by interactivity heuristics.
-    pub(crate) runtime_ns: u64,
-
-    /// Fixed-point CPU usage estimate in nanoseconds.
-    pub(crate) cpu_estimate: u64,
 
     /// Backing allocation for the guarded kernel stack.
     stack: kstack::KernelStack,
@@ -237,10 +192,10 @@ pub(crate) struct Thread {
     pub(crate) stack_top: VirtAddr,
 
     /// Saved trap frame restored when the thread is resumed.
-    pub(crate) frame: *mut TrapFrame,
+    frame: AtomicPtr<TrapFrame>,
 
     #[cfg(target_arch = "x86_64")]
-    pub(crate) fpu: crate::arch::cpu::FpuState,
+    fpu: UnsafeCell<crate::arch::cpu::FpuState>,
 
     /// Parking handshake shared between the scheduler and wait sites.
     park_state: AtomicU8,
@@ -255,7 +210,7 @@ pub(crate) struct Thread {
     park_seq: AtomicU64,
 
     /// Heap-allocated entry closure that runs when the thread starts.
-    task: Option<Box<dyn KernelTask>>,
+    task: IrqSpinLock<Option<Box<dyn KernelTask>>>,
 
     /// Process state shared by user threads.
     process: Option<Arc<Process>>,
@@ -298,19 +253,18 @@ impl ThreadName {
     }
 }
 
-// SAFETY: `Thread` instances are scheduler-owned and mutated under scheduler
-// synchronization. Reaping excludes all run/registry users and revokes scoped
-// priority-inheritance access before releasing storage.
+// SAFETY: the scheduler owns the allocation and transfers execution between
+// CPUs under the relevant CPU locks. The entry closure is Send and locked.
 unsafe impl Send for Thread {}
-// SAFETY: shared access is coordinated by the scheduler and low-level locks.
+// SAFETY: the scheduler accesses SchedulingState only under the owning CPU
+// lock (both CPU locks during migration). The saved FPU image is accessed
+// only by its executing CPU with IRQs masked, or before publication. Other
+// shared data is immutable, atomic, or protected by a lock, including the
+// intrusive links under their respective list locks.
 unsafe impl Sync for Thread {}
 
-// Intrusive list adapters used by the scheduler.
-//
-// These use `UnsafeRef` rather than `&'static Thread` because the scheduler
-// also hands out `&mut Thread` for the same records while they are linked;
-// holding shared references in the lists at the same time would be an aliasing
-// violation.
+// UnsafeRef keeps each intrusive link non-owning. The scheduler reclaims the
+// allocation after all three lists and any scoped lifetime users release it.
 intrusive_adapter!(pub(crate) ThreadAdapter = UnsafeRef<Thread>: Thread { runq_link: LinkedListLink });
 intrusive_adapter!(pub(crate) ExitedThreadAdapter = UnsafeRef<Thread>: Thread { reap_link: LinkedListLink });
 intrusive_adapter!(pub(crate) AllThreadAdapter = UnsafeRef<Thread>: Thread { all_link: LinkedListLink });
@@ -319,6 +273,7 @@ const PARK_STATE_IDLE: u8 = 0;
 const PARK_STATE_WAITING: u8 = 1;
 const PARK_STATE_PARKED: u8 = 2;
 
+/// Outcome of consuming a particular scheduler park sequence.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub(crate) enum WakeResult {
     Stale,
@@ -326,7 +281,9 @@ pub(crate) enum WakeResult {
     Parked,
 }
 
+/// Type-erased entry function owned by the initial frame of a kernel thread.
 trait KernelTask: Send {
+    /// Runs the owned entry closure and exits the current kernel thread.
     fn run(self: Box<Self>) -> !;
 }
 
@@ -341,8 +298,8 @@ where
 }
 
 impl Thread {
-    fn publish_state(&mut self, state: ThreadState) {
-        self.state = state;
+    /// Publishes the lifecycle state under the owning scheduler lock.
+    pub(super) fn publish_state(&self, state: ThreadState) {
         self.state_atomic.store(state as u8, Ordering::Release);
     }
 
@@ -363,11 +320,12 @@ impl Thread {
         self.runq_link.is_linked()
     }
 
-    /// Returns whether this thread is the per-CPU idle task.
+    /// Returns whether this thread runs without a user process.
     pub(crate) fn is_kernel(&self) -> bool {
         self.process.is_none()
     }
 
+    /// Returns whether this is a CPU's dedicated idle thread.
     pub(crate) fn is_idle(&self) -> bool {
         self.flags.contains(ThreadFlags::IDLE)
     }
@@ -379,7 +337,30 @@ impl Thread {
 
     /// Returns whether the thread may migrate to another CPU.
     pub(crate) fn can_migrate(&self) -> bool {
-        !self.no_migrate && self.migration_pins.load(Ordering::Acquire) == 0
+        !self.flags.contains(ThreadFlags::NO_MIGRATE)
+            && self.migration_pins.load(Ordering::Acquire) == 0
+    }
+
+    /// Snapshots the explicit CPU mask, if one has been set.
+    pub(super) fn affinity(&self) -> Option<Arc<[u8]>> {
+        self.affinity.lock().clone()
+    }
+
+    /// Replaces the mask on an unpublished thread or under its CPU queue lock.
+    /// Returns the old mask for the caller to drop outside the scheduler lock.
+    pub(super) fn swap_affinity(&self, mask: Option<Arc<[u8]>>) -> Option<Arc<[u8]>> {
+        core::mem::replace(&mut *self.affinity.lock(), mask)
+    }
+
+    /// Checks permission to run on a CPU independently of its online state.
+    #[inline]
+    pub(super) fn allows_cpu(&self, cpu_id: usize) -> bool {
+        self.is_kernel()
+            || self
+                .affinity
+                .lock()
+                .as_deref()
+                .is_none_or(|mask| super::sched::mask_contains(mask, cpu_id))
     }
 
     /// Returns the CPU that currently owns this thread.
@@ -494,52 +475,23 @@ impl Thread {
         assert!(previous != 0, "thread: migration pin underflow");
     }
 
-    /// Returns the priority this thread should run at.
-    ///
-    /// Lent priority from blocked lock waiters always wins over the thread's
-    /// own computed priority.
+    /// Returns the active priority, including priority inherited from waiters.
     #[inline]
-    pub(crate) fn effective_priority(&self) -> u8 {
-        self.base_priority.min(self.lent_priority)
+    pub(super) fn priority(&self) -> u8 {
+        self.priority.load(Ordering::Relaxed)
     }
 
-    /// Recomputes the active priority from the base and any lent priority.
+    /// Publishes the active priority after a scheduler recalculation.
     #[inline]
-    pub(crate) fn refresh_priority(&mut self) {
-        self.priority = self.effective_priority();
-    }
-
-    /// Marks the thread runnable on run-queue bucket `rqindex`.
-    pub(crate) fn mark_ready(&mut self, rqindex: u8) {
-        self.publish_state(ThreadState::Ready);
-        self.rqindex = rqindex;
-    }
-
-    /// Marks the thread blocked until a wake event arrives.
-    pub(crate) fn mark_blocked(&mut self, now_ns: u64) {
-        self.sleep_start_ns = now_ns;
-        self.publish_state(ThreadState::Blocked);
-    }
-
-    /// Marks the thread as permanently exited.
-    pub(crate) fn mark_exited(&mut self) {
-        self.publish_state(ThreadState::Exited);
+    pub(super) fn set_priority(&self, priority: u8) {
+        self.priority.store(priority, Ordering::Relaxed);
     }
 
     /// Marks the thread as running on `cpu_id` at `now_ns`.
-    pub(crate) fn mark_running(&mut self, cpu_id: usize, now_ns: u64) {
+    pub(super) fn mark_running(&self, cpu_id: usize, now_ns: u64) {
         self.publish_state(ThreadState::Running);
         self.set_cpu(cpu_id);
         self.set_last_run_ns(now_ns);
-    }
-
-    /// Clears and returns the deferred slice-end flag.
-    pub(crate) fn take_slice_end(&mut self) -> bool {
-        let exhausted = self.flags.contains(ThreadFlags::SLICEEND);
-        if exhausted {
-            self.flags.remove(ThreadFlags::SLICEEND);
-        }
-        exhausted
     }
 
     /// Publishes an intent to sleep before yielding to the scheduler.
@@ -612,14 +564,47 @@ impl Thread {
         }
     }
 
+    /// Loads the saved frame pointer. Access to the frame itself is CPU-local.
+    pub(super) fn frame(&self) -> *mut TrapFrame {
+        self.frame.load(Ordering::Relaxed)
+    }
+
+    /// Records a frame on the local thread's stack during trap return.
+    pub(super) fn set_frame(&self, frame: *mut TrapFrame) {
+        self.frame.store(frame, Ordering::Relaxed);
+    }
+
+    /// Saves this CPU's floating-point state into this thread's image.
+    ///
+    /// # Safety
+    /// The thread must be unpublished or the local outgoing thread before it
+    /// becomes eligible to run elsewhere. Shared images require IRQs masked.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) unsafe fn save_fpu(&self) {
+        // SAFETY: the caller excludes other accesses to this FPU image.
+        unsafe { (&mut *self.fpu.get()).save() };
+    }
+
+    /// Restores this thread's floating-point state on its selected CPU.
+    ///
+    /// # Safety
+    /// IRQs must be masked and this thread must be the local selection. Kernel
+    /// code must not hold live floating-point registers across restoration.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) unsafe fn restore_fpu(&self) {
+        // SAFETY: the caller owns the local context and the image cannot be
+        // modified until this CPU next saves it.
+        unsafe { (&*self.fpu.get()).restore() };
+    }
+
     /// Returns whether the saved trap frame pointer still resides in this
     /// thread's kernel stack allocation.
     pub(crate) fn has_valid_frame_ptr(&self) -> bool {
-        let frame = self.frame as usize as u64;
+        let frame = self.frame() as usize as u64;
         let stack_top = self.stack_top.as_u64();
         let stack_base = stack_top.saturating_sub(KSTACK_SIZE as u64);
 
-        frame >= stack_base && frame + size_of::<TrapFrame>() as u64 <= stack_top
+        frame >= stack_base && frame <= stack_top - size_of::<TrapFrame>() as u64
     }
 
     /// Checks the stack used by an architecture return path before it blocks.
@@ -632,7 +617,7 @@ impl Thread {
     /// Returns whether the low-end stack canary is still intact.
     ///
     /// The guard page below every kernel stack is the primary overflow
-    /// detector; this canary only catches writes that skip past the guard.
+    /// detector. This canary catches writes that skip past the guard.
     pub(crate) fn has_valid_stack_canary(&self) -> bool {
         let base = self.stack.base().as_u64() as *const u64;
         (0..STACK_CANARY_WORDS).all(|index| {
@@ -643,13 +628,15 @@ impl Thread {
     }
 }
 
+/// Takes the one-shot task from the new thread and runs it.
 extern "C" fn thread_entry(thread_ptr: usize) -> ! {
     crate::sys::sched::publish_deferred_exit();
     // SAFETY: the scheduler passes the leaked `Thread` pointer used to create
     // this initial frame and starts it exactly once.
-    let thread = unsafe { &mut *(thread_ptr as *mut Thread) };
+    let thread = unsafe { &*(thread_ptr as *const Thread) };
     let task = thread
         .task
+        .lock()
         .take()
         .expect("thread: missing task in thread entry");
     task.run()
@@ -664,7 +651,7 @@ pub(crate) fn allocate_thread<F, R>(
     priority: u8,
     flags: ThreadFlags,
     task: F,
-) -> &'static mut Thread
+) -> NonNull<Thread>
 where
     F: FnOnce() -> R + Send + 'static,
 {
@@ -680,33 +667,49 @@ where
         None,
         None,
     );
+    // SAFETY: the boxed record is live and has not been published.
+    let record = unsafe { thread.as_ref() };
     // SAFETY: `frame` points inside the exclusively owned stack allocation and
     // is properly aligned for the architecture trap frame.
     unsafe {
         crate::arch::cpu::init_kernel_thread_frame(
-            thread.frame,
-            thread.stack_top.as_u64(),
+            record.frame(),
+            record.stack_top.as_u64(),
             thread_entry as *const () as usize,
-            thread as *mut Thread as usize,
+            thread.as_ptr() as usize,
             0,
         );
     }
     thread
 }
 
-/// Allocates a user thread with a prepared initial userspace frame.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn allocate_user_thread(
+/// Selects the initial frame and whether to inherit the caller's CPU context.
+pub(super) enum UserStart<'a> {
+    /// Starts an initial process with a fresh user frame.
+    Process { entry: u64, stack: u64 },
+    /// Starts a new thread with a fresh frame and the caller's CPU context.
+    Thread { entry: u64, stack: u64 },
+    /// Copies a parent syscall frame to start the fork child.
+    Fork(&'a TrapFrame),
+}
+
+impl UserStart<'_> {
+    /// New threads and forked children inherit affinity and, on x86, FPU state.
+    pub(super) fn inherits_context(&self) -> bool {
+        !matches!(self, Self::Process { .. })
+    }
+}
+
+/// Allocates a user thread and initializes its private frame.
+pub(super) fn allocate_user_thread(
     id: usize,
     cpu: usize,
     now_ns: u64,
     priority: u8,
-    nice: i8,
     process: Arc<Process>,
-    entry: u64,
-    stack: u64,
+    start: UserStart<'_>,
     thread_pointer: u64,
-) -> &'static mut Thread {
+) -> NonNull<Thread> {
     let address_space = process.address_space();
     let thread = allocate_thread_record(
         id,
@@ -715,56 +718,33 @@ pub(crate) fn allocate_user_thread(
         ThreadClass::Timeshare,
         priority,
         ThreadFlags::empty(),
-        nice,
+        process.nice(),
         None,
         Some(process),
         Some(address_space),
     );
-    thread.set_thread_pointer(thread_pointer);
-    // SAFETY: `frame` points inside the exclusively owned stack allocation and
-    // is properly aligned for the architecture trap frame.
+    // SAFETY: the record and its stack frame are valid, private allocations.
+    // If forking, the borrowed parent frame stays live throughout the copy.
     unsafe {
-        crate::arch::cpu::init_user_thread_frame(thread.frame, entry, stack);
+        let record = thread.as_ref();
+        record.set_thread_pointer(thread_pointer);
+        match start {
+            UserStart::Process { entry, stack } | UserStart::Thread { entry, stack } => {
+                crate::arch::cpu::init_user_thread_frame(record.frame(), entry, stack);
+            }
+            UserStart::Fork(parent) => {
+                crate::arch::cpu::init_forked_user_thread_frame(record.frame(), parent);
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if start.inherits_context() {
+            record.save_fpu();
+        }
     }
     thread
 }
 
-/// Allocates a child user thread from a copied parent syscall frame.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn allocate_forked_user_thread(
-    id: usize,
-    cpu: usize,
-    now_ns: u64,
-    priority: u8,
-    nice: i8,
-    process: Arc<Process>,
-    parent_frame: &TrapFrame,
-    thread_pointer: u64,
-) -> &'static mut Thread {
-    let address_space = process.address_space();
-    let thread = allocate_thread_record(
-        id,
-        cpu,
-        now_ns,
-        ThreadClass::Timeshare,
-        priority,
-        ThreadFlags::empty(),
-        nice,
-        None,
-        Some(process),
-        Some(address_space),
-    );
-    thread.set_thread_pointer(thread_pointer);
-    // SAFETY: `frame` points inside the exclusively owned stack allocation,
-    // while `parent_frame` remains live for the duration of this copy.
-    unsafe {
-        crate::arch::cpu::init_forked_user_thread_frame(thread.frame, parent_frame);
-    }
-    #[cfg(target_arch = "x86_64")]
-    thread.fpu.save();
-    thread
-}
-
+/// Allocates a record and guarded stack before publishing a runnable thread.
 #[allow(clippy::too_many_arguments)]
 fn allocate_thread_record(
     id: usize,
@@ -777,7 +757,7 @@ fn allocate_thread_record(
     task: Option<Box<dyn KernelTask>>,
     process: Option<Arc<Process>>,
     address_space: Option<Arc<VmSpace>>,
-) -> &'static mut Thread {
+) -> NonNull<Thread> {
     let stack = kstack::allocate().expect("thread: out of kernel stack arena space");
     let stack_base = stack.base();
     let stack_top = stack.top();
@@ -798,51 +778,42 @@ fn allocate_thread_record(
     } else {
         ThreadState::Ready
     };
-    let thread = Box::leak(Box::new(Thread {
+    let thread = Box::into_raw(Box::new(Thread {
         runq_link: LinkedListLink::new(),
         reap_link: LinkedListLink::new(),
         all_link: LinkedListLink::new(),
         id,
         lifetime: Arc::new(ThreadLifetime::new()),
-        state,
         class,
         flags,
-        no_migrate: flags.contains(ThreadFlags::NO_MIGRATE),
-        priority,
-        base_priority: priority,
-        ithread_base_priority: priority,
-        lent_priority: u8::MAX,
-        boost_count: 0,
+        scheduling: SchedulingState::new(priority, now_ns),
+        priority: AtomicU8::new(priority),
         #[cfg(debug_assertions)]
         held_locks: IrqSpinLock::new(crate::sys::lockdep::HeldLocks::new()),
-        user_priority: priority,
         nice: AtomicI8::new(nice.clamp(NICE_MIN, NICE_MAX)),
         cpu: AtomicUsize::new(cpu),
-        rqindex: priority,
-        slice_ns: 0,
-        cpu_window_start_ns: now_ns,
-        cpu_last_update_ns: now_ns,
+        affinity: IrqSpinLock::new(None),
         last_run_ns: AtomicU64::new(now_ns),
-        sleep_start_ns: 0,
-        slptime_ns: 0,
-        runtime_ns: 0,
-        cpu_estimate: 0,
         stack,
         stack_top,
-        frame,
+        frame: AtomicPtr::new(frame),
         #[cfg(target_arch = "x86_64")]
-        fpu: crate::arch::cpu::FpuState::new(),
+        fpu: UnsafeCell::new(crate::arch::cpu::FpuState::new()),
         park_state: AtomicU8::new(PARK_STATE_IDLE),
         state_atomic: AtomicU8::new(state as u8),
         migration_pins: AtomicUsize::new(0),
         park_seq: AtomicU64::new(0),
-        task,
+        task: IrqSpinLock::new(task),
         process,
         address_space: IrqSpinLock::new(address_space),
         thread_pointer: AtomicU64::new(0),
         name: IrqSpinLock::new(ThreadName::new()),
     }));
-    *thread.lifetime.thread.lock() = core::ptr::from_mut(thread);
+    // SAFETY: Box returns a non-null pointer to the new record.
+    let thread = unsafe { NonNull::new_unchecked(thread) };
+    // SAFETY: the record is live and has not been published.
+    let lifetime = unsafe { &thread.as_ref().lifetime };
+    *lifetime.thread.lock() = thread.as_ptr();
     thread
 }
 

@@ -15,6 +15,21 @@ index 9b7d774..2bc5079 100644
  elif host_machine.system() == 'ironclad'
  	rtld_include_dirs += include_directories('sysdeps/ironclad/include')
  	libc_include_dirs += include_directories('sysdeps/ironclad/include')
+diff --git mlibc-clean/options/ansi/generic/time.cpp mlibc-workdir/options/ansi/generic/time.cpp
+index 86146a6..75677ef 100644
+--- mlibc-clean/options/ansi/generic/time.cpp
++++ mlibc-workdir/options/ansi/generic/time.cpp
+@@ -615,1 +615,4 @@
+ int clock_getres(clockid_t clockid, struct timespec *res) {
++	struct timespec unused;
++	if (!res)
++		res = &unused;
+@@ -631,1 +634,4 @@
+ int clock_nanosleep(clockid_t clockid, int flags, const struct timespec *req, struct timespec *rem) {
++	if constexpr (mlibc::IsImplemented<ClockNanosleep>)
++		return mlibc::sysdep_or_enosys<ClockNanosleep>(clockid, flags, req, rem);
++
+
 diff --git mlibc-clean/options/glibc/generic/printf.cpp mlibc-workdir/options/glibc/generic/printf.cpp
 index 4abb00d..2bffe59 100644
 --- mlibc-clean/options/glibc/generic/printf.cpp
@@ -154,10 +169,18 @@ index bf8126b..b8ce2d4 100644
  				optarg = nullptr;
  				return -1;
 diff --git mlibc-clean/options/internal/include/mlibc/sysdep-signatures.hpp mlibc-workdir/options/internal/include/mlibc/sysdep-signatures.hpp
-index 35f023f..90ca671 100644
+index 35f023f..5c0d7f2 100644
 --- mlibc-clean/options/internal/include/mlibc/sysdep-signatures.hpp
 +++ mlibc-workdir/options/internal/include/mlibc/sysdep-signatures.hpp
-@@ -135,6 +135,7 @@ SYSDEP_FUNC(Pselect, int num_fds, fd_set *read_set, fd_set *write_set, fd_set *e
+@@ -76,6 +76,7 @@ SYSDEP_FUNC(ClockGet, int clock, time_t *secs, long *nanos);
+ SYSDEP_FUNC(ClockSet, int clock, time_t secs, long nanos);
+ SYSDEP_FUNC(ClockGetres, int clock, time_t *secs, long *nanos);
+ SYSDEP_FUNC(Sleep, time_t *secs, long *nanos);
++SYSDEP_FUNC(ClockNanosleep, clockid_t clock, int flags, const struct timespec *request, struct timespec *remainder);
+ SYSDEP_FUNC(Isatty, int fd);
+ SYSDEP_FUNC(Rmdir, const char *path);
+ SYSDEP_FUNC(Unlinkat, int dirfd, const char *path, int flags);
+@@ -135,6 +136,7 @@ SYSDEP_FUNC(Pselect, int num_fds, fd_set *read_set, fd_set *write_set, fd_set *e
  SYSDEP_FUNC(GetRusage, int scope, struct rusage *usage);
  SYSDEP_FUNC(GetRlimit, int resource, struct rlimit *limit);
  SYSDEP_FUNC(SetRlimit, int resource, const struct rlimit *limit);
@@ -166,10 +189,19 @@ index 35f023f..90ca671 100644
  SYSDEP_FUNC(SetPriority, int which, id_t who, int prio);
  SYSDEP_FUNC(GetSchedparam, void *tcb, int *policy, struct sched_param *param);
 diff --git mlibc-clean/options/internal/include/mlibc/sysdep-tags.hpp mlibc-workdir/options/internal/include/mlibc/sysdep-tags.hpp
-index 25d7520..edf1939 100644
+index 25d7520..0a4e6e7 100644
 --- mlibc-clean/options/internal/include/mlibc/sysdep-tags.hpp
 +++ mlibc-workdir/options/internal/include/mlibc/sysdep-tags.hpp
-@@ -294,6 +294,8 @@ struct GetRusage {};
+@@ -70,6 +70,8 @@ struct ClockSet {};
+ struct ClockGetres {};
+ // int sys_sleep(time_t *secs, long *nanos);
+ struct Sleep {};
++// int sys_clock_nanosleep(clockid_t clock, int flags, const struct timespec *request, struct timespec *remainder);
++struct ClockNanosleep {};
+ // // In contrast to the isatty() library function, the sysdep function uses return value
+ // // zero (and not one) to indicate that the file is a terminal.
+ // int sys_isatty(int fd);
+@@ -294,6 +296,8 @@ struct GetRusage {};
  struct GetRlimit {};
  // int sys_setrlimit(int resource, const struct rlimit *limit);
  struct SetRlimit {};
@@ -628,10 +660,10 @@ index 0000000..29dd4ad
 +} // namespace mlibc
 diff --git mlibc-workdir/sysdeps/roanix/generic/sysdeps.cpp mlibc-workdir/sysdeps/roanix/generic/sysdeps.cpp
 new file mode 100644
-index 0000000..e564133
+index 0000000..3529029
 --- /dev/null
 +++ mlibc-workdir/sysdeps/roanix/generic/sysdeps.cpp
-@@ -0,0 +1,1691 @@
+@@ -0,0 +1,1716 @@
 +#include <dirent.h>
 +#include <errno.h>
 +#include <fcntl.h>
@@ -749,6 +781,16 @@ index 0000000..e564133
 +    }
 +}
 +
++struct timespec file_timespec(int64_t ns) {
++    constexpr int64_t second = 1000000000;
++    struct timespec time{ns / second, ns % second};
++    if (time.tv_nsec < 0) {
++        --time.tv_sec;
++        time.tv_nsec += second;
++    }
++    return time;
++}
++
 +void fill_stat(const struct roanix_stat &source, struct stat *target) {
 +    memset(target, 0, sizeof(*target));
 +    target->st_dev = source.device;
@@ -761,12 +803,9 @@ index 0000000..e564133
 +    target->st_size = source.size;
 +    target->st_blksize = 4096;
 +    target->st_blocks = (source.size + 511) / 512;
-+    target->st_atim.tv_sec = source.accessed_ns / 1000000000;
-+    target->st_atim.tv_nsec = source.accessed_ns % 1000000000;
-+    target->st_mtim.tv_sec = source.modified_ns / 1000000000;
-+    target->st_mtim.tv_nsec = source.modified_ns % 1000000000;
-+    target->st_ctim.tv_sec = source.changed_ns / 1000000000;
-+    target->st_ctim.tv_nsec = source.changed_ns % 1000000000;
++    target->st_atim = file_timespec(source.accessed_ns);
++    target->st_mtim = file_timespec(source.modified_ns);
++    target->st_ctim = file_timespec(source.changed_ns);
 +}
 +
 +} // namespace
@@ -1594,43 +1633,37 @@ index 0000000..e564133
 +        ROANIX_SYS_TIMERFD_GETTIME, fd, as_word(value)));
 +}
 +
++int Sysdeps<ClockNanosleep>::operator()(
++        clockid_t clock, int flags, const struct timespec *request, struct timespec *remainder) {
++    return syscall_error(roanix_syscall4(
++        ROANIX_SYS_CLOCK_NANOSLEEP, clock, flags, as_word(request), as_word(remainder)));
++}
++
 +int Sysdeps<Sleep>::operator()(time_t *seconds, long *nanoseconds) {
-+    if (*seconds < 0 || *nanoseconds < 0 || *nanoseconds >= 1000000000)
-+        return EINVAL;
-+    time_t started_seconds;
-+    long started_nanoseconds;
-+    bool timed = !Sysdeps<ClockGet>::operator()(CLOCK_MONOTONIC,
-+        &started_seconds, &started_nanoseconds);
-+    int error = syscall_error(roanix_syscall2(
-+        ROANIX_SYS_CLOCK_SLEEP, *seconds, *nanoseconds));
++    struct timespec request = {*seconds, *nanoseconds};
++    struct timespec remainder;
++    int error = Sysdeps<ClockNanosleep>::operator()(CLOCK_MONOTONIC, 0, &request, &remainder);
 +    if (!error) {
 +        *seconds = 0;
 +        *nanoseconds = 0;
-+    } else if (error == EINTR && timed) {
-+        time_t now_seconds;
-+        long now_nanoseconds;
-+        if (!Sysdeps<ClockGet>::operator()(CLOCK_MONOTONIC, &now_seconds, &now_nanoseconds)) {
-+            time_t elapsed_seconds = now_seconds - started_seconds;
-+            long elapsed_nanoseconds = now_nanoseconds - started_nanoseconds;
-+            if (elapsed_nanoseconds < 0) {
-+                --elapsed_seconds;
-+                elapsed_nanoseconds += 1000000000;
-+            }
-+            if (elapsed_seconds > *seconds
-+                    || (elapsed_seconds == *seconds && elapsed_nanoseconds >= *nanoseconds)) {
-+                *seconds = 0;
-+                *nanoseconds = 0;
-+            } else {
-+                *seconds -= elapsed_seconds;
-+                *nanoseconds -= elapsed_nanoseconds;
-+                if (*nanoseconds < 0) {
-+                    --*seconds;
-+                    *nanoseconds += 1000000000;
-+                }
-+            }
-+        }
++    } else if (error == EINTR) {
++        *seconds = remainder.tv_sec;
++        *nanoseconds = remainder.tv_nsec;
 +    }
 +    return error;
++}
++
++int Sysdeps<GetAffinity>::operator()(pid_t pid, size_t size, cpu_set_t *mask) {
++    long result = roanix_syscall3(ROANIX_SYS_SCHED_GETAFFINITY, pid, size, as_word(mask));
++    if (int error = syscall_error(result))
++        return error;
++    auto written = static_cast<size_t>(result);
++    memset(reinterpret_cast<char *>(mask) + written, 0, size - written);
++    return 0;
++}
++
++int Sysdeps<SetAffinity>::operator()(pid_t pid, size_t size, const cpu_set_t *mask) {
++    return syscall_error(roanix_syscall3(ROANIX_SYS_SCHED_SETAFFINITY, pid, size, as_word(mask)));
 +}
 +
 +gid_t Sysdeps<GetGid>::operator()() { return 0; }
@@ -1717,11 +1750,19 @@ index 0000000..e564133
 +}
 +
 +int Sysdeps<GetHostname>::operator()(char *buffer, size_t size) {
-+    const char hostname[] = "local";
-+    if (size < sizeof(hostname))
++    struct utsname name;
++    if (int error = Sysdeps<Uname>{}(&name); error)
++        return error;
++    size_t length = strlen(name.nodename) + 1;
++    if (size < length)
 +        return ENAMETOOLONG;
-+    memcpy(buffer, hostname, sizeof(hostname));
++    memcpy(buffer, name.nodename, length);
 +    return 0;
++}
++
++int Sysdeps<SetHostname>::operator()(const char *buffer, size_t size) {
++    return syscall_error(roanix_syscall2(
++        ROANIX_SYS_SYSTEM_SETHOSTNAME, as_word(buffer), size));
 +}
 +
 +int Sysdeps<Uname>::operator()(struct utsname *name) {
@@ -2169,8 +2210,24 @@ index 0000000..e564133
 +    return syscall_error(result);
 +}
 +
-+int Sysdeps<ClockSet>::operator()(int, time_t, long) {
-+    return ENOSYS;
++int Sysdeps<ClockSet>::operator()(int clock, time_t seconds, long nanoseconds) {
++    return syscall_error(roanix_syscall3(ROANIX_SYS_CLOCK_SET, clock, seconds, nanoseconds));
++}
++
++int Sysdeps<ClockGetres>::operator()(int clock, time_t *seconds, long *nanoseconds) {
++    return syscall_error(roanix_syscall3(
++        ROANIX_SYS_CLOCK_GETRES, clock, as_word(seconds), as_word(nanoseconds)));
++}
++
++int Sysdeps<Getcpu>::operator()(int *cpu) {
++    return syscall_error(roanix_syscall2(ROANIX_SYS_SYSTEM_GETCPU, as_word(cpu), 0));
++}
++
++int Sysdeps<Utimensat>::operator()(
++        int dirfd, const char *path, const struct timespec times[2], int flags) {
++    static_assert(sizeof(struct timespec) == 16);
++    return syscall_error(roanix_syscall4(
++        ROANIX_SYS_FILE_UTIMENSAT, dirfd, as_word(path), as_word(times), flags));
 +}
 +
 +int Sysdeps<VmMap>::operator()(
@@ -2409,10 +2466,10 @@ index 0000000..375b4f1
 \ No newline at end of file
 diff --git mlibc-workdir/sysdeps/roanix/include/mlibc/sysdeps.hpp mlibc-workdir/sysdeps/roanix/include/mlibc/sysdeps.hpp
 new file mode 100644
-index 0000000..6224310
+index 0000000..bb243ff
 --- /dev/null
 +++ mlibc-workdir/sysdeps/roanix/include/mlibc/sysdeps.hpp
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,183 @@
 +#pragma once
 +
 +#include <mlibc/sysdep-signatures.hpp>
@@ -2522,6 +2579,9 @@ index 0000000..6224310
 +    TimerfdSettime,
 +    TimerfdGettime,
 +    Sleep,
++    ClockNanosleep,
++    GetAffinity,
++    SetAffinity,
 +    GetGid,
 +    GetEgid,
 +    GetUid,
@@ -2539,9 +2599,11 @@ index 0000000..6224310
 +    Chmod,
 +    Fchmod,
 +    Fchmodat,
++    Utimensat,
 +    Ttyname,
 +    GetLoginR,
 +    GetHostname,
++    SetHostname,
 +    Uname,
 +    Sysconf,
 +    GetEntropy,
@@ -2563,6 +2625,7 @@ index 0000000..6224310
 +    Tcgetwinsize,
 +    Tcsetwinsize,
 +    ClockGet,
++    ClockGetres,
 +    ClockSet,
 +    VmMap,
 +    VmUnmap,
@@ -2576,6 +2639,7 @@ index 0000000..6224310
 +    Reboot,
 +    Sync,
 +    Yield,
++    Getcpu,
 +    Tgkill,
 +    ThreadSetname,
 +    ThreadGetname
@@ -2591,10 +2655,10 @@ index 0000000..6224310
 +} // namespace mlibc
 diff --git mlibc-workdir/sysdeps/roanix/include/roanix/syscall.h mlibc-workdir/sysdeps/roanix/include/roanix/syscall.h
 new file mode 100644
-index 0000000..13f98b8
+index 0000000..470eb0d
 --- /dev/null
 +++ mlibc-workdir/sysdeps/roanix/include/roanix/syscall.h
-@@ -0,0 +1,313 @@
+@@ -0,0 +1,321 @@
 +#ifndef ROANIX_SYSCALL_H
 +#define ROANIX_SYSCALL_H
 +
@@ -2705,7 +2769,15 @@ index 0000000..13f98b8
 +    ROANIX_SYS_PROCESS_PARENT_SIGNAL,
 +    ROANIX_SYS_PROCESS_GETMAIN_TID,
 +    ROANIX_SYS_FILE_WRITEV,
-+    ROANIX_SYS_FILE_MKNODAT
++    ROANIX_SYS_FILE_MKNODAT,
++    ROANIX_SYS_CLOCK_SET,
++    ROANIX_SYS_CLOCK_GETRES,
++    ROANIX_SYS_SYSTEM_GETCPU,
++    ROANIX_SYS_SYSTEM_SETHOSTNAME,
++    ROANIX_SYS_FILE_UTIMENSAT,
++    ROANIX_SYS_CLOCK_NANOSLEEP,
++    ROANIX_SYS_SCHED_GETAFFINITY,
++    ROANIX_SYS_SCHED_SETAFFINITY
 +};
 +
 +enum {
@@ -2739,9 +2811,9 @@ index 0000000..13f98b8
 +    uint32_t kind;
 +    uint64_t links;
 +    uint64_t size;
-+    uint64_t accessed_ns;
-+    uint64_t modified_ns;
-+    uint64_t changed_ns;
++    int64_t accessed_ns;
++    int64_t modified_ns;
++    int64_t changed_ns;
 +    uint64_t rdev; /* Requested with statat bit 31. */
 +};
 +

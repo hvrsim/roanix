@@ -248,6 +248,7 @@ pub(crate) fn map_process_error(error: proc::Error) -> Errno {
         proc::Error::Filesystem(error) => map_fs_error(error),
         proc::Error::Memory(error) => map_memory_error(error),
         proc::Error::TooManyFiles => Errno::TooManyFiles,
+        proc::Error::TaskIdsExhausted => Errno::TryAgain,
         proc::Error::BadFileDescriptor => Errno::BadFileDescriptor,
         proc::Error::NoSuchProcess => Errno::NoProcess,
         proc::Error::NoChild => Errno::NoChild,

@@ -6,8 +6,10 @@ import os
 import platform
 import plistlib
 import re
+import shlex
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 from dataclasses import dataclass
@@ -21,6 +23,10 @@ from .roanix_common import (
 
 
 JINX_COMMIT = "287ceaf9a2c08b43dbc56d38d8b815fd990a2192"
+
+# GCC's all-gcc build needs the bootstrap sysroot for configure probes.
+# Bump the gcc-host revision if the headers change the result of those probes.
+ORDER_ONLY_BUILD_DEPS = {"host:gcc-host": {"mlibc-headers"}}
 
 
 @dataclass(frozen=True)
@@ -40,6 +46,8 @@ class PackageInputs:
     fingerprint: str
     dirty: bool
     edit: str
+    # Accept stamps from before order-only dependencies when all inputs still match.
+    legacy_fingerprint: str | None = None
 
 
 # Let the shell evaluate architecture-specific settings in the recipes.
@@ -235,7 +243,7 @@ class Jinx:
             name = source
         return name
 
-    def resolve_packages(self, names, *, runtime=False):
+    def resolve_packages(self, names, *, runtime=False, for_fingerprint=False):
         recipes = self.recipe_index()
         resolved = set()
         ordered = []
@@ -247,8 +255,10 @@ class Jinx:
             if name not in recipes:
                 raise ValueError(f"no recipe for {name}")
             recipe = recipes[name]
+            order_only = ORDER_ONLY_BUILD_DEPS.get(name, ()) if for_fingerprint and not runtime else ()
             for dependency in (recipe.runtime if runtime else recipe.build):
-                visit(dependency)
+                if dependency not in order_only:
+                    visit(dependency)
             if not runtime or not recipe.bootstrap:
                 ordered.append(name)
 
@@ -332,12 +342,17 @@ class Jinx:
                 dirty.add(name)
 
         inputs = {}
-        for name in ordered:
-            closure = sorted(self.resolve_packages((name,)))
+
+        def fingerprint(closure):
             values = [config_key, JINX_COMMIT, [(dep, fingerprints[dep]) for dep in closure]]
-            fingerprint = hashlib.sha256(json.dumps(values).encode()).hexdigest()
+            return hashlib.sha256(json.dumps(values).encode()).hexdigest()
+
+        for name in ordered:
+            closure = sorted(self.resolve_packages((name,), for_fingerprint=True))
+            legacy = sorted(self.resolve_packages((name,)))
             inputs[name] = PackageInputs(
-                fingerprint, bool(changed_config or dirty.intersection(closure)), fingerprints[name][1],
+                fingerprint(closure), bool(changed_config or dirty.intersection(closure)), fingerprints[name][1],
+                fingerprint(legacy) if legacy != closure else None,
             )
         return inputs
 
@@ -366,7 +381,10 @@ class Jinx:
         archive = self.package_file(name)
         record = self.cached_inputs(archive)
         if record:
-            return (record.get("inputs") != inputs.fingerprint
+            matching = record.get("inputs") == inputs.fingerprint or (
+                inputs.legacy_fingerprint is not None and record.get("inputs") == inputs.legacy_fingerprint
+            )
+            return (not matching
                     or (explicit and (need_sources or not record.get("local"))))
         return explicit or inputs.dirty or (archive.is_file() and stamp(archive).is_file())
 
@@ -386,8 +404,11 @@ class Jinx:
             owner = self.recipe_owner(name)
             archive = self.package_file(name)
             if not self.needs_rebuild(name, package, explicit=name == force, need_sources=need_sources):
-                if archive.is_file() and not self.cached_inputs(archive):
+                record = self.cached_inputs(archive)
+                if archive.is_file() and record is None:
                     self.record_inputs(archive, package.fingerprint, local=False)
+                elif record and package.legacy_fingerprint and record.get("inputs") == package.legacy_fingerprint:
+                    self.record_inputs(archive, package.fingerprint, local=bool(record.get("local")))
                 continue
             worktree, _ = self.edit_paths(owner)
             if recipes[name].build:
@@ -575,21 +596,29 @@ class Jinx:
                 run(*command, "init", self.project, f"ARCH={self.arch}", cwd=self.work, env=env)
             self.ready = True
 
-        if common.VERBOSE or args[0] not in ("update", "rebuild"):
+        if args[0] not in ("update", "rebuild"):
             return run(*command, *args, cwd=self.work, env=env, **kwargs)
+        argv = [str(arg) for arg in (*command, *args)]
+        if common.VERBOSE:
+            msg(shlex.join(argv), detail=True)
         package = args[1] if args[0] == "rebuild" else "update"
         self.logs.mkdir(parents=True, exist_ok=True)
         path = self.logs / f"package-{package}.log"
         msg(f"Build log: {path.relative_to(ROOT)}", detail=True)
-        with path.open("w") as log:
-            result = subprocess.run(
-                [str(arg) for arg in (*command, *args)],
-                cwd=self.work, env=os.environ | env, stdout=log, stderr=subprocess.STDOUT,
-                check=False,
-            )
-        if result.returncode:
-            raise RuntimeError(f"Jinx failed ({result.returncode}); see {path.relative_to(ROOT)}")
-        return result
+        with path.open("wb") as log, subprocess.Popen(
+            argv, cwd=self.work, env=os.environ | env,
+            stdout=log if self.args.silent else subprocess.PIPE, stderr=subprocess.STDOUT,
+        ) as build:
+            if build.stdout is not None:
+                while chunk := build.stdout.read1(8192):
+                    log.write(chunk)
+                    log.flush()
+                    sys.stdout.buffer.write(chunk)
+                    sys.stdout.buffer.flush()
+            status = build.wait()
+        if status:
+            raise RuntimeError(f"Jinx failed ({status}); see {path.relative_to(ROOT)}")
+        return subprocess.CompletedProcess(argv, status)
 
     def executable(self):
         if self.binary is not None:
