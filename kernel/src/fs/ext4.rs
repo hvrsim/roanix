@@ -14,7 +14,7 @@ use alloc::{
 use core::any::Any;
 
 use crate::{
-    dev::block::{BlockClaim, BlockDevice},
+    device::block::{BlockClaim, BlockDevice},
     mem::{IoSink, IoSource, VmObject},
     sys::sync::Once,
 };

@@ -7,9 +7,9 @@
 
 use alloc::{format, sync::Arc, vec::Vec};
 
-use crate::{
-    dev::block::{self, BlockDevice},
-    driver::error::{Error, Result},
+use crate::device::{
+    Error, Result,
+    block::{self, BlockDevice},
 };
 
 const GPT_SIGNATURE: &[u8; 8] = b"EFI PART";
@@ -37,6 +37,7 @@ pub fn scan(device: &Arc<BlockDevice>) {
                 match block::register_partition(
                     &name,
                     device.clone(),
+                    partition.number,
                     partition.first,
                     partition.blocks,
                     partition.uuid,

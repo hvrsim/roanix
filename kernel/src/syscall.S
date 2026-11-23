@@ -116,6 +116,7 @@ syscall_table:
     .quad syscall_clock_nanosleep
     .quad syscall_sched_getaffinity
     .quad syscall_sched_setaffinity
+    .quad syscall_module_control
 .size syscall_table, . - syscall_table
 
 .globl syscall_table_count

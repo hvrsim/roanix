@@ -259,7 +259,7 @@ crate::syscall_handler! {
         if file.is_path() {
             return Err(Errno::BadFileDescriptor);
         }
-        let spec = crate::dev::tty::ioctl_spec(request);
+        let spec = crate::device::tty::ioctl_spec(request);
         if spec.size > MAX_IOCTL_SIZE {
             return Err(Errno::Invalid);
         }
@@ -270,14 +270,14 @@ crate::syscall_handler! {
                 .read_user(VirtAddr::new(argument), &mut bytes)
                 .map_err(map_memory_error)?;
         }
-        if request == crate::dev::tty::TIOCSPGRP {
+        if request == crate::device::tty::TIOCSPGRP {
             let group =
                 i32::from_ne_bytes(bytes.as_slice().try_into().map_err(|_| Errno::Invalid)?);
             if group <= 0 || !proc::process_group_in_session(group as usize, process.session()) {
                 return Err(Errno::Permission);
             }
         }
-        if request == crate::dev::tty::TIOCSCTTY
+        if request == crate::device::tty::TIOCSCTTY
             && process
                 .controlling_tty_key()
                 .is_some_and(|key| key != file.vnode().key())
@@ -295,11 +295,11 @@ crate::syscall_handler! {
                 other => map_fs_error(other),
             })?;
         match request {
-            crate::dev::tty::TIOCSCTTY => process.set_controlling_tty(file.clone()),
-            crate::dev::tty::TIOCNOTTY if process.session() == process.pid() => {
+            crate::device::tty::TIOCSCTTY => process.set_controlling_tty(file.clone()),
+            crate::device::tty::TIOCNOTTY if process.session() == process.pid() => {
                 proc::clear_session_controlling_tty(process.session(), file.vnode().key());
             }
-            crate::dev::tty::TIOCNOTTY => process.clear_controlling_tty(file.vnode().key()),
+            crate::device::tty::TIOCNOTTY => process.clear_controlling_tty(file.vnode().key()),
             _ => {}
         }
         if spec.output && spec.size != 0 {
@@ -960,7 +960,7 @@ fn file_open_at(process: &Process, dirfd: i32, path: u64, flags: u64, mode: u64)
         && file
             .ioctl(
                 ioctl_context(process)?,
-                crate::dev::tty::TIOCSCTTY,
+                crate::device::tty::TIOCSCTTY,
                 0,
                 &mut [],
             )

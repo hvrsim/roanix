@@ -13,8 +13,7 @@ use limine::{
 use log::{error, info};
 
 pub mod arch;
-pub mod dev;
-pub mod driver;
+mod device;
 pub mod fs;
 pub mod mem;
 pub mod proc;
@@ -54,9 +53,9 @@ unsafe extern "C" fn rmain() -> ! {
 
     mem::init();
     sys::smp::discover();
-    driver::init();
+    device::init_early();
 
-    driver::load_boot_modules(initramfs).expect("boot: failed to load required boot modules");
+    device::load_boot_modules(initramfs).expect("boot: failed to load required boot modules");
     arch::init_platform();
 
     if let Some(boot_time_ns) = boot_time_ns {
@@ -77,13 +76,13 @@ fn init_thread(initramfs: &[u8]) {
     mem::start_page_daemon();
     sys::random::init();
     fs::init();
-    dev::init();
+    device::init_devfs();
     sys::initramfs::populate(initramfs).expect("boot: failed to import initramfs");
 
     // The import is serial. Keep the other CPUs offline until it finishes
     // so retiring temporary heap mappings needs no remote TLB invalidations.
     sys::smp::start_secondary_cpus();
-    driver::load_packaged_modules().expect("boot: failed to load packaged driver modules");
+    device::load_packaged_modules().expect("boot: failed to load packaged driver modules");
 
     info!(
         target: "boot",
@@ -133,14 +132,14 @@ fn mount_boot_root() -> fs::Result<()> {
     }
 
     let find_root = || match lookup {
-        Some(uuid) => dev::block::find_partition(uuid),
-        None => dev::block::find(name),
+        Some(uuid) => device::block::find_partition(uuid),
+        None => device::block::find(name),
     };
 
     for _ in 0..9 {
         match find_root() {
             Ok(device) => return fs::mount_block_device(device, source, b"/", "ext4"),
-            Err(driver::Error::NotFound) => sys::clock::sleep(Duration::from_secs(1)),
+            Err(device::Error::NotFound) => sys::clock::sleep(Duration::from_secs(1)),
             Err(error) => return Err(error.into()),
         }
     }

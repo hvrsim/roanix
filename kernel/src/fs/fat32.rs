@@ -15,7 +15,7 @@ use alloc::{
 use core::{any::Any, char};
 
 use crate::{
-    dev::block::{BlockClaim, BlockDevice},
+    device::block::{BlockClaim, BlockDevice},
     mem::{self, VmObject, VmPager},
     sys::sync::{Mutex, Once},
 };

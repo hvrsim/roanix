@@ -846,7 +846,7 @@ impl Process {
                     session_id: self.session() as i32,
                     is_session_leader: true,
                 },
-                crate::dev::tty::TIOCNOTTY,
+                crate::device::tty::TIOCNOTTY,
                 0,
                 &mut [],
             );
@@ -981,7 +981,7 @@ pub fn spawn_init(rescue: bool) -> Result<usize> {
             session_id: pid as i32,
             is_session_leader: true,
         };
-        console.ioctl(context, crate::dev::tty::TIOCSCTTY, 0, &mut [])?;
+        console.ioctl(context, crate::device::tty::TIOCSCTTY, 0, &mut [])?;
         process.set_controlling_tty(console);
         log::error!(target: "boot", "starting the serial rescue shell on /dev/ttyS0");
     }

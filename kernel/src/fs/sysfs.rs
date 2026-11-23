@@ -9,7 +9,7 @@ use super::vnode::{
 };
 use super::{
     Error, OpenFlags, Result,
-    devfs::{self, DeviceInfo},
+    devfs::{self, DeviceInfo, DeviceNodeKind},
 };
 use crate::{
     mem::{IoSink, IoSource},
@@ -115,20 +115,41 @@ impl Data {
             }
             Self::Uevent(device) => {
                 let (major, minor) = device.numbers();
-                let devtype = if device.path.starts_with("dri/") {
-                    "DEVTYPE=drm_minor\n"
-                } else {
-                    ""
-                };
-                format!(
-                    "MAJOR={major}\nMINOR={minor}\nDEVNAME={}\n{devtype}",
-                    device.path
-                )
-                .into_bytes()
+                let mut text = format!("MAJOR={major}\nMINOR={minor}\nDEVNAME={}\n", device.path);
+                match &device.kind {
+                    DeviceNodeKind::Block {
+                        partition: Some(partition),
+                        ..
+                    } => {
+                        text.push_str(&format!("DEVTYPE=partition\nPARTN={}\n", partition.number));
+                        if let Some(uuid) = partition.uuid {
+                            text.push_str(&format!("PARTUUID={}\n", format_gpt_uuid(uuid)));
+                        }
+                    }
+                    DeviceNodeKind::Block {
+                        partition: None, ..
+                    } => text.push_str("DEVTYPE=disk\n"),
+                    DeviceNodeKind::Character if device.subsystem() == "drm" => {
+                        text.push_str("DEVTYPE=drm_minor\n");
+                    }
+                    DeviceNodeKind::Character => {}
+                }
+                text.into_bytes()
             }
             _ => Vec::new(),
         }
     }
+}
+
+fn format_gpt_uuid(uuid: [u8; 16]) -> String {
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = uuid;
+    // GPT stores the first three GUID fields in little-endian byte order.
+    format!(
+        "{:08x}-{:04x}-{:04x}-{i:02x}{j:02x}-{k:02x}{l:02x}{m:02x}{n:02x}{o:02x}{p:02x}",
+        u32::from_le_bytes([a, b, c, d]),
+        u16::from_le_bytes([e, f]),
+        u16::from_le_bytes([g, h]),
+    )
 }
 fn insert(tree: &mut Tree, path: String, generation: u64, data: Data) {
     tree.insert(path, Entry { generation, data });
@@ -163,6 +184,7 @@ fn build_tree() -> Result<Tree> {
         "devices",
         "devices/virtual",
         "class",
+        "block",
         "dev",
         "dev/char",
         "dev/block",
@@ -188,10 +210,11 @@ fn build_tree() -> Result<Tree> {
         let subsystem = device.subsystem();
         directory(&mut tree, &format!("class/{subsystem}"), 0);
         directory(&mut tree, &format!("devices/virtual/{subsystem}"), 0);
-        let base = if subsystem == "input" {
+        let base = device.syspath();
+        if subsystem == "input" {
             let index = name.strip_prefix("event").unwrap_or(name);
-            let parent = format!("devices/virtual/input/input{index}");
-            directory(&mut tree, &parent, device.id);
+            let parent = base.rsplit_once('/').ok_or(Error::InvalidArgument)?.0;
+            directory(&mut tree, parent, device.id);
             for child in ["id", "capabilities"] {
                 directory(&mut tree, &format!("{parent}/{child}"), device.id);
             }
@@ -234,11 +257,36 @@ fn build_tree() -> Result<Tree> {
                 device.id,
                 Data::Link(format!("/sys/{parent}")),
             );
-            format!("{parent}/{name}")
-        } else {
-            format!("devices/virtual/{subsystem}/{name}")
-        };
+        }
         directory(&mut tree, &base, device.id);
+        if let DeviceNodeKind::Block { sectors, partition } = &device.kind {
+            insert(
+                &mut tree,
+                format!("{base}/size"),
+                device.id,
+                Data::File(format!("{sectors}\n").into_bytes()),
+            );
+            if let Some(partition) = partition {
+                for (attribute, value) in [
+                    ("partition", partition.number as u64),
+                    ("start", partition.start),
+                ] {
+                    insert(
+                        &mut tree,
+                        format!("{base}/{attribute}"),
+                        device.id,
+                        Data::File(format!("{value}\n").into_bytes()),
+                    );
+                }
+            } else {
+                insert(
+                    &mut tree,
+                    format!("block/{name}"),
+                    device.id,
+                    Data::Link(format!("/sys/{base}")),
+                );
+            }
+        }
         insert(
             &mut tree,
             format!("{base}/subsystem"),
@@ -262,7 +310,7 @@ fn build_tree() -> Result<Tree> {
             &mut tree,
             format!(
                 "dev/{}/{major}:{minor}",
-                if device.block { "block" } else { "char" }
+                if device.is_block() { "block" } else { "char" }
             ),
             device.id,
             Data::Link(format!("/sys/{base}")),

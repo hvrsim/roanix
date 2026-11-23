@@ -16,8 +16,10 @@ use core::{
 
 use crate::{
     arch,
-    dev::node,
-    fs::{Error, OpenFlags, PollEvents, Result, devfs::DeviceNodeOps},
+    fs::{
+        Error, OpenFlags, PollEvents, Result,
+        devfs::{self, DeviceNodeKind, DeviceNodeOps, OwnerId},
+    },
     mem::{IoSink, IoSource},
     sys::{
         event::{Event, EventListener, EventSource},
@@ -526,11 +528,12 @@ fn wait_for_arrival(arrival: EventListener<'_>) -> Result<()> {
 
 /// Publishes the root-only kernel log device after devfs is mounted.
 pub(crate) fn register_device() -> Result<()> {
-    node::create_native_node(
-        None,
-        node::root()?,
-        "kmsg",
-        node::kind::CHARACTER,
+    let devfs = devfs::global()?;
+    devfs.create_device(
+        OwnerId::KERNEL,
+        devfs.root_id(),
+        b"kmsg",
+        DeviceNodeKind::Character,
         0o600,
         Arc::new(Kmsg),
     )?;

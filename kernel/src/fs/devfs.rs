@@ -83,20 +83,37 @@ impl DevNodeId {
 }
 
 /// Device vnode type created by a driver.
-#[repr(u32)]
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Clone)]
 pub enum DeviceNodeKind {
     /// Byte-stream character device.
-    Character = 1,
+    Character,
     /// Random-access block device.
-    Block = 2,
+    Block {
+        /// Size in 512-byte sectors, as reported by sysfs.
+        sectors: u64,
+        /// Partition metadata when the node represents part of a disk.
+        partition: Option<PartitionInfo>,
+    },
+}
+
+/// Immutable partition metadata captured before the devfs node is published.
+#[derive(Clone)]
+pub struct PartitionInfo {
+    /// Name of the containing disk.
+    pub disk: Arc<str>,
+    /// One-based partition number from the partition table.
+    pub number: usize,
+    /// Offset from the beginning of the disk in 512-byte sectors.
+    pub start: u64,
+    /// Unique GPT partition GUID in its on-disk byte order, when available.
+    pub uuid: Option<[u8; 16]>,
 }
 
 impl DeviceNodeKind {
-    fn vnode_kind(self) -> VnodeKind {
+    fn vnode_kind(&self) -> VnodeKind {
         match self {
             Self::Character => VnodeKind::CharacterDevice,
-            Self::Block => VnodeKind::BlockDevice,
+            Self::Block { .. } => VnodeKind::BlockDevice,
         }
     }
 }
@@ -314,7 +331,7 @@ pub trait DeviceNodeOps: Send + Sync {
 pub(crate) struct DeviceInfo {
     pub id: u64,
     pub path: String,
-    pub block: bool,
+    pub kind: DeviceNodeKind,
 }
 
 impl DeviceInfo {
@@ -324,7 +341,7 @@ impl DeviceInfo {
             "input"
         } else if self.path.starts_with("dri/") {
             "drm"
-        } else if self.block {
+        } else if self.is_block() {
             "block"
         } else if name.starts_with("tty") || name == "console" || name == "ptmx" {
             "tty"
@@ -335,12 +352,22 @@ impl DeviceInfo {
 
     pub fn syspath(&self) -> String {
         let name = self.path.rsplit('/').next().unwrap_or(&self.path);
-        if self.subsystem() == "input" {
+        if let DeviceNodeKind::Block {
+            partition: Some(partition),
+            ..
+        } = &self.kind
+        {
+            alloc::format!("devices/virtual/block/{}/{name}", partition.disk)
+        } else if self.subsystem() == "input" {
             let index = name.strip_prefix("event").unwrap_or(name);
             alloc::format!("devices/virtual/input/input{index}/{name}")
         } else {
             alloc::format!("devices/virtual/{}/{name}", self.subsystem())
         }
+    }
+
+    pub fn is_block(&self) -> bool {
+        matches!(self.kind, DeviceNodeKind::Block { .. })
     }
 
     /// Reads input metadata through the same driver ABI as evdev clients.
@@ -437,7 +464,7 @@ impl DeviceInfo {
         {
             (226, index)
         } else {
-            (if self.block { 259 } else { 240 }, self.id as u32)
+            (if self.is_block() { 259 } else { 240 }, self.id as u32)
         }
     }
 }
@@ -460,6 +487,7 @@ struct DevRecord {
     owner: OwnerId,
     parent: DevNodeId,
     vnode: Vnode,
+    kind: Option<DeviceNodeKind>,
     /// Name index used by lookup.
     children: BTreeMap<Arc<[u8]>, DevNodeId>,
     /// Identifier index used by readdir. Names are shared with `children`, and
@@ -521,6 +549,7 @@ impl Devfs {
                 owner: OwnerId::KERNEL,
                 parent: root_id,
                 vnode: root.clone(),
+                kind: None,
                 children: BTreeMap::new(),
                 ordered: BTreeMap::new(),
             },
@@ -542,12 +571,7 @@ impl Devfs {
             .records
             .iter()
             .filter_map(|(id, record)| {
-                if !matches!(
-                    record.vnode.kind(),
-                    VnodeKind::CharacterDevice | VnodeKind::BlockDevice
-                ) {
-                    return None;
-                }
+                let kind = record.kind.as_ref()?;
                 let mut components = Vec::new();
                 let mut current = *id;
                 while current != self.root_id() {
@@ -566,7 +590,7 @@ impl Devfs {
                 Some(DeviceInfo {
                     id: id.get(),
                     path,
-                    block: record.vnode.kind() == VnodeKind::BlockDevice,
+                    kind: kind.clone(),
                 })
             })
             .collect()
@@ -589,7 +613,7 @@ impl Devfs {
             owner,
             parent,
             name,
-            VnodeKind::Directory,
+            None,
             mode,
             DevfsData::Directory,
         )
@@ -609,7 +633,7 @@ impl Devfs {
             owner,
             parent,
             name,
-            kind.vnode_kind(),
+            Some(kind),
             mode,
             DevfsData::Device(operations),
         )
@@ -675,9 +699,18 @@ impl Devfs {
             .collect())
     }
 
+    /// Checks all owned nodes without revoking them or changing the namespace.
     pub(crate) fn can_remove_owner(&self, owner: OwnerId) -> Result<()> {
         let state = self.state.lock();
-        validate_owner_removal(&state, owner)
+        validate_no_foreign_children(&state, owner)?;
+        for record in state.records.values().filter(|record| record.owner == owner) {
+            if record.vnode.is_covered()
+                || node_operations(&record.vnode)?.lifecycle.load(Ordering::Acquire) != 0
+            {
+                return Err(Error::Busy);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn force_remove_owner(&self, owner: OwnerId) -> Result<()> {
@@ -724,7 +757,7 @@ impl Devfs {
         owner: OwnerId,
         parent: DevNodeId,
         name: &[u8],
-        kind: VnodeKind,
+        kind: Option<DeviceNodeKind>,
         mode: u16,
         data: DevfsData,
     ) -> Result<DevNodeId> {
@@ -750,8 +783,9 @@ impl Devfs {
         if id.get() == 0 {
             return Err(Error::NoSpace);
         }
-        let vnode = self.make_node(id, kind, mode, data);
-        if kind == VnodeKind::Directory {
+        let vnode_kind = kind.as_ref().map_or(VnodeKind::Directory, DeviceNodeKind::vnode_kind);
+        let vnode = self.make_node(id, vnode_kind, mode, data);
+        if kind.is_none() {
             node_operations(&parent_record.vnode)?
                 .links
                 .fetch_add(1, Ordering::AcqRel);
@@ -767,6 +801,7 @@ impl Devfs {
                 owner,
                 parent,
                 vnode,
+                kind,
                 children: BTreeMap::new(),
                 ordered: BTreeMap::new(),
             },
@@ -774,7 +809,7 @@ impl Devfs {
         self.used_nodes.fetch_add(1, Ordering::AcqRel);
         self.generation.fetch_add(1, Ordering::AcqRel);
         drop(state);
-        if kind != VnodeKind::Directory
+        if vnode_kind != VnodeKind::Directory
             && let Some(info) = self
                 .devices()
                 .into_iter()
@@ -941,10 +976,6 @@ impl DevfsNode {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                 (state & NODE_OPEN_MASK != 0).then(|| state - NODE_OPEN_ONE)
             });
-    }
-
-    fn is_idle(&self) -> bool {
-        self.lifecycle.load(Ordering::Acquire) == 0
     }
 
     fn try_revoke(&self) -> Result<()> {
@@ -1357,19 +1388,6 @@ fn remove_record(state: &mut DevfsState, node: DevNodeId) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn validate_owner_removal(state: &DevfsState, owner: OwnerId) -> Result<()> {
-    validate_no_foreign_children(state, owner)?;
-    state
-        .records
-        .values()
-        .filter(|record| record.owner == owner)
-        .try_for_each(|record| {
-            (!record.vnode.is_covered() && node_operations(&record.vnode)?.is_idle())
-                .then_some(())
-                .ok_or(Error::Busy)
-        })
 }
 
 fn validate_no_foreign_children(state: &DevfsState, owner: OwnerId) -> Result<()> {

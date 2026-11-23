@@ -46,13 +46,13 @@ pub fn mount_block(source: &str, target: &[u8], filesystem: &str) -> Result<()> 
     if name.is_empty() || name.as_bytes().contains(&b'/') {
         return Err(Error::InvalidArgument);
     }
-    let device = crate::dev::block::find(name).map_err(Error::from)?;
+    let device = crate::device::block::find(name).map_err(Error::from)?;
     mount_block_device(device, source, target, filesystem)
 }
 
 /// Mounts a resolved block device and retains its original source in mount metadata.
 pub(crate) fn mount_block_device(
-    device: alloc::sync::Arc<crate::dev::block::BlockDevice>,
+    device: alloc::sync::Arc<crate::device::block::BlockDevice>,
     source: &str,
     target: &[u8],
     filesystem: &str,

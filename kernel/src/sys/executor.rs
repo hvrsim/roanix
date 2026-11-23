@@ -82,11 +82,6 @@ impl<T: Send + 'static> SerialExecutor<T> {
         Ok(())
     }
 
-    /// Returns the number of accepted callbacks that have not started.
-    pub fn pending_count(&self) -> usize {
-        self.pending.lock().operations.len()
-    }
-
     /// Waits for all operations preceding a barrier. Later submissions may run.
     /// Returns `Full` when the queue cannot admit the barrier. Callers may retry.
     pub fn flush(&self) -> Result<(), SubmitError> {

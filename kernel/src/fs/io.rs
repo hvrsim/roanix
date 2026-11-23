@@ -5,7 +5,7 @@
 
 use super::{Error, Result};
 use crate::{
-    dev::block::{BlockClaim, BlockDevice},
+    device::block::{BlockClaim, BlockDevice},
     mem::{self, VmObject, VmPager},
 };
 use alloc::sync::Arc;

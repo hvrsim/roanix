@@ -326,6 +326,24 @@ index 0000000..9e8955e
 +    );
 +    exit(result);
 +}
+diff --git mlibc-workdir/sysdeps/roanix/generic/modctl.cpp mlibc-workdir/sysdeps/roanix/generic/modctl.cpp
+new file mode 100644
+index 0000000..c241fd0
+--- /dev/null
++++ mlibc-workdir/sysdeps/roanix/generic/modctl.cpp
+@@ -0,0 +1,12 @@
++#include <errno.h>
++#include <roanix/modctl.h>
++#include <roanix/syscall.h>
++
++ssize_t roanix_modctl(int operation, uintptr_t argument, size_t size) {
++    long result = roanix_syscall3(ROANIX_SYS_MODULE_CONTROL, operation, argument, size);
++    if (result < 0) {
++        errno = -result;
++        return -1;
++    }
++    return result;
++}
 diff --git mlibc-workdir/sysdeps/roanix/generic/sockets.cpp mlibc-workdir/sysdeps/roanix/generic/sockets.cpp
 new file mode 100644
 index 0000000..29dd4ad
@@ -2653,12 +2671,49 @@ index 0000000..bb243ff
 +};
 +
 +} // namespace mlibc
+diff --git mlibc-workdir/sysdeps/roanix/include/roanix/modctl.h mlibc-workdir/sysdeps/roanix/include/roanix/modctl.h
+new file mode 100644
+index 0000000..3d0f9a4
+--- /dev/null
++++ mlibc-workdir/sysdeps/roanix/include/roanix/modctl.h
+@@ -0,0 +1,31 @@
++#ifndef ROANIX_MODCTL_H
++#define ROANIX_MODCTL_H
++
++#include <stdint.h>
++#include <sys/types.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum roanix_modctl_operation {
++    ROANIX_MODCTL_LIST = 0,
++    ROANIX_MODCTL_LOAD = 1,
++    ROANIX_MODCTL_UNLOAD = 2,
++};
++
++/*
++ * LIST takes a writable buffer address and its byte capacity. It returns the
++ * size of the sorted, newline-delimited list, without a terminating NUL.
++ * A zero or insufficient capacity leaves the buffer untouched.
++ * LOAD takes a readable regular-file descriptor and a size of zero.
++ * UNLOAD takes a UTF-8 module name address and byte length, excluding any NUL.
++ * LOAD and UNLOAD return zero on success. Errors return -1 and set errno.
++ */
++ssize_t roanix_modctl(int operation, uintptr_t argument, size_t size);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
 diff --git mlibc-workdir/sysdeps/roanix/include/roanix/syscall.h mlibc-workdir/sysdeps/roanix/include/roanix/syscall.h
 new file mode 100644
-index 0000000..470eb0d
+index 0000000..c2ca371
 --- /dev/null
 +++ mlibc-workdir/sysdeps/roanix/include/roanix/syscall.h
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,322 @@
 +#ifndef ROANIX_SYSCALL_H
 +#define ROANIX_SYSCALL_H
 +
@@ -2777,7 +2832,8 @@ index 0000000..470eb0d
 +    ROANIX_SYS_FILE_UTIMENSAT,
 +    ROANIX_SYS_CLOCK_NANOSLEEP,
 +    ROANIX_SYS_SCHED_GETAFFINITY,
-+    ROANIX_SYS_SCHED_SETAFFINITY
++    ROANIX_SYS_SCHED_SETAFFINITY,
++    ROANIX_SYS_MODULE_CONTROL
 +};
 +
 +enum {
@@ -2982,10 +3038,10 @@ index 0000000..470eb0d
 +#endif
 diff --git mlibc-workdir/sysdeps/roanix/meson.build mlibc-workdir/sysdeps/roanix/meson.build
 new file mode 100644
-index 0000000..66a15a8
+index 0000000..f2a340c
 --- /dev/null
 +++ mlibc-workdir/sysdeps/roanix/meson.build
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,135 @@
 +sysdep_supported_options = {
 +    'posix': true,
 +    'linux': true,
@@ -2999,6 +3055,7 @@ index 0000000..66a15a8
 +
 +libc_sources += files(
 +    'generic/entry.cpp',
++    'generic/modctl.cpp',
 +    'generic/sockets.cpp',
 +    'generic/sysdeps.cpp',
 +    'generic/thread.cpp',
@@ -3073,6 +3130,7 @@ index 0000000..66a15a8
 +    )
 +
 +    install_headers(
++        'include/roanix/modctl.h',
 +        'include/roanix/syscall.h',
 +        subdir: 'roanix',
 +    )
