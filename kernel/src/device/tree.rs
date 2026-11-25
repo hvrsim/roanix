@@ -16,7 +16,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::sys::sync::{Mutex, Once};
 
@@ -35,6 +35,27 @@ use super::{
 
 /// Maximum device-name length in bytes.
 pub const MAX_NAME: usize = 96;
+
+/// Immutable USB interface metadata exposed to userspace.
+#[derive(Clone, Copy)]
+pub(crate) struct UsbInterface {
+    pub(crate) id: u64,
+    pub(crate) class: u32,
+}
+
+static USB_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Version of the USB portion of the sysfs tree.
+pub(crate) fn usb_generation() -> u64 {
+    USB_GENERATION.load(Ordering::Acquire)
+}
+
+/// Returns the published USB interfaces, including those awaiting a driver.
+pub(crate) fn usb_interfaces() -> Vec<UsbInterface> {
+    let mut interfaces = Vec::new();
+    for_each(|device| interfaces.extend(device.usb_interface()));
+    interfaces
+}
 
 /// Device lifecycle state.
 pub mod state {
@@ -184,6 +205,19 @@ impl Device {
     /// Returns the bus this device is attached to.
     pub fn bus(&self) -> Option<&Arc<Bus>> {
         self.bus.as_ref()
+    }
+
+    fn usb_interface(&self) -> Option<UsbInterface> {
+        if self.bus()?.name() != "usb" || self.properties.get("usb.interface").is_none() {
+            return None;
+        }
+        let PropValue::U32(class) = self.properties.get("class")? else {
+            return None;
+        };
+        Some(UsbInterface {
+            id: self.header.id(),
+            class: *class,
+        })
     }
 
     /// Returns the module that created this device.
@@ -595,6 +629,7 @@ pub fn add(builder: DeviceBuilder) -> Result<Arc<Device>> {
             interfaces: Vec::new(),
         }),
     });
+    let usb = device.usb_interface();
     {
         let mut children = parent.inner.lock();
         // Re-check under the same critical section that publishes the child:
@@ -615,8 +650,14 @@ pub fn add(builder: DeviceBuilder) -> Result<Arc<Device>> {
         // this child. The attachment also prevents bus unregister during add.
         module::link(device.owner(), device.bus().and_then(|bus| bus.owner()))?;
         children.children.push(device.clone());
+        if usb.is_some() {
+            USB_GENERATION.fetch_add(1, Ordering::Release);
+        }
     }
 
+    if let Some(interface) = usb {
+        crate::fs::sysfs::emit_usb("add", interface, None);
+    }
     super::probe::attach(&device);
     Ok(device)
 }
@@ -710,12 +751,16 @@ pub fn remove(device: &Arc<Device>) -> Result<()> {
 
         super::irq::release_device_interrupts(device);
         module::unlink(device.owner(), device.bus().and_then(|bus| bus.owner()));
+        let usb = device.usb_interface();
         if let Some(parent) = device.parent() {
-            parent
-                .inner
-                .lock()
-                .children
-                .retain(|child| !Arc::ptr_eq(child, device));
+            let mut children = parent.inner.lock();
+            children.children.retain(|child| !Arc::ptr_eq(child, device));
+            if usb.is_some() {
+                USB_GENERATION.fetch_add(1, Ordering::Release);
+            }
+        }
+        if let Some(interface) = usb {
+            crate::fs::sysfs::emit_usb("remove", interface, None);
         }
 
         device.header.poison();

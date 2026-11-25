@@ -9,7 +9,7 @@ use alloc::{
 use core::{
     any::Any,
     cmp,
-    sync::atomic::{AtomicU16, AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use crate::{
@@ -24,8 +24,8 @@ use super::{
     error::{Error, Result},
     path,
     vnode::{
-        CreateKind, DirEntry, FileSystem, FileTimes, FilesystemId, NodeId, SetAttr, StatFs, Vnode,
-        VnodeAttr, VnodeKey, VnodeKind, VnodeOps, VnodeWeak,
+        CreateKind, DirEntry, FileSystem, FileTimes, FilesystemId, NodeId, Permissions, SetAttr,
+        StatFs, Vnode, VnodeAttr, VnodeKey, VnodeKind, VnodeOps, VnodeWeak,
     },
 };
 
@@ -67,7 +67,7 @@ pub struct Tmpfs {
 struct TmpfsNode {
     filesystem: Weak<Tmpfs>,
     kind: VnodeKind,
-    mode: AtomicU16,
+    permissions: IrqSpinLock<Permissions>,
     links: AtomicU64,
     size: AtomicU64,
     times: FileTimes,
@@ -86,6 +86,7 @@ enum TmpfsData {
 
 struct TmpfsFile {
     object: Arc<VmObject>,
+    shared_writers: Weak<()>,
 }
 
 struct TmpfsDirectory {
@@ -170,7 +171,11 @@ impl Tmpfs {
             rename_lock: Mutex::new(()),
             root: Once::new(),
         });
-        let root = filesystem.allocate_node(CreateKind::Directory, 0o755, VnodeWeak::new())?;
+        let root = filesystem.allocate_node(
+            CreateKind::Directory,
+            Permissions::root(0o755),
+            VnodeWeak::new(),
+        )?;
         filesystem.root.call_once(|| root);
         Ok(filesystem)
     }
@@ -178,7 +183,7 @@ impl Tmpfs {
     fn allocate_node(
         self: &Arc<Self>,
         kind: CreateKind,
-        mode: u16,
+        permissions: Permissions,
         parent: VnodeWeak,
     ) -> Result<Vnode> {
         let id = NodeId::new(self.next_node.fetch_add(1, Ordering::Relaxed));
@@ -199,6 +204,7 @@ impl Tmpfs {
                         ObjectKind::Vnode,
                         self.page_account.clone(),
                     ),
+                    shared_writers: Weak::new(),
                 })),
             ),
             CreateKind::Directory => (
@@ -231,7 +237,7 @@ impl Tmpfs {
         let node = TmpfsNode {
             filesystem: Arc::downgrade(self),
             kind: vnode_kind,
-            mode: AtomicU16::new(mode),
+            permissions: IrqSpinLock::new(permissions),
             links: AtomicU64::new(links),
             size: AtomicU64::new(size),
             times: FileTimes::new(),
@@ -316,6 +322,12 @@ impl TmpfsNode {
         self.times.touch_changed();
     }
 
+    // The file lock orders content changes and writable mapping admission with
+    // the permission snapshot used by exec.
+    fn clear_set_id(&self) {
+        self.permissions.lock().mode &= !0o6000;
+    }
+
     fn write_locked(
         &self,
         file: &mut TmpfsFile,
@@ -325,6 +337,7 @@ impl TmpfsNode {
         offset
             .checked_add(source.len() as u64)
             .ok_or(Error::FileTooLarge)?;
+        self.clear_set_id();
         let written = file
             .object
             .write_from(offset, source)
@@ -336,6 +349,7 @@ impl TmpfsNode {
     }
 
     fn truncate_locked(&self, file: &mut TmpfsFile, size: u64) -> Result<()> {
+        self.clear_set_id();
         file.object.truncate(size).map_err(Error::from)?;
         self.size.store(size, Ordering::Release);
         self.touch_modified();
@@ -506,12 +520,15 @@ impl VnodeOps for TmpfsNode {
 
     fn getattr(&self, vnode: &Vnode) -> Result<VnodeAttr> {
         let times = self.times.snapshot();
+        let permissions = *self.permissions.lock();
         Ok(VnodeAttr {
             key: vnode.key(),
             kind: self.kind,
             size: self.size.load(Ordering::Acquire),
             links: self.links.load(Ordering::Acquire),
-            mode: self.mode.load(Ordering::Acquire),
+            mode: permissions.mode,
+            uid: permissions.uid,
+            gid: permissions.gid,
             accessed_ns: times.accessed_ns,
             modified_ns: times.modified_ns,
             changed_ns: times.changed_ns,
@@ -522,8 +539,16 @@ impl VnodeOps for TmpfsNode {
         if let Some(size) = attr.size {
             self.truncate(vnode, size)?;
         }
-        if let Some(mode) = attr.mode {
-            self.mode.store(mode, Ordering::Release);
+        if let TmpfsData::File(file) = &self.data {
+            let file = file.write();
+            if attr.mode.is_some_and(|mode| mode & 0o6000 != 0)
+                && file.shared_writers.strong_count() != 0
+            {
+                return Err(Error::TextBusy);
+            }
+            self.permissions.lock().update(attr);
+        } else {
+            self.permissions.lock().update(attr);
         }
         self.times.update(attr);
         Ok(())
@@ -553,7 +578,13 @@ impl VnodeOps for TmpfsNode {
             .unwrap_or_else(|| directory.clone()))
     }
 
-    fn create(&self, directory: &Vnode, name: &[u8], kind: CreateKind, mode: u16) -> Result<Vnode> {
+    fn create(
+        &self,
+        directory: &Vnode,
+        name: &[u8],
+        kind: CreateKind,
+        permissions: Permissions,
+    ) -> Result<Vnode> {
         path::validate_leaf_name(name)?;
         let filesystem = self.filesystem()?;
         let directory_data = self.directory()?;
@@ -566,7 +597,7 @@ impl VnodeOps for TmpfsNode {
         }
         entries.ensure_insert_capacity()?;
 
-        let child = filesystem.allocate_node(kind, mode, directory.downgrade())?;
+        let child = filesystem.allocate_node(kind, permissions, directory.downgrade())?;
         if child.kind() == VnodeKind::Directory {
             self.links.fetch_add(1, Ordering::AcqRel);
         }
@@ -806,6 +837,35 @@ impl VnodeOps for TmpfsNode {
     fn truncate(&self, _vnode: &Vnode, size: u64) -> Result<()> {
         let mut file = self.file()?.write();
         self.truncate_locked(&mut file, size)
+    }
+
+    fn begin_shared_write(&self) -> Result<Option<Arc<()>>> {
+        let mut file = self.file()?.write();
+        if let Some(writers) = file.shared_writers.upgrade() {
+            return Ok(Some(writers));
+        }
+        self.clear_set_id();
+        self.touch_changed();
+        let writers = Arc::new(());
+        file.shared_writers = Arc::downgrade(&writers);
+        Ok(Some(writers))
+    }
+
+    fn read_executable(&self, vnode: &Vnode) -> Result<(VnodeAttr, Vec<u8>)> {
+        let file = self.file()?.read();
+        let attrs = self.getattr(vnode)?;
+        let size = usize::try_from(attrs.size).map_err(|_| Error::FileTooLarge)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(size)
+            .map_err(|_| Error::OutOfMemory)?;
+        bytes.resize(size, 0);
+        if file.object.read_at(0, &mut bytes).map_err(Error::from)? != size {
+            return Err(Error::Io);
+        }
+        drop(file);
+        self.touch_accessed();
+        Ok((attrs, bytes))
     }
 
     fn memory_object(&self, _vnode: &Vnode) -> Result<Arc<VmObject>> {

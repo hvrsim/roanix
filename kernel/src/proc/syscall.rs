@@ -349,7 +349,18 @@ crate::syscall_handler! {
                 hard: u64::from_ne_bytes(bytes[8..].try_into().unwrap()) as usize,
             })
         };
-        target.update_descriptor_limit(new, |old| {
+        let credentials = caller.credentials();
+        if caller.pid() != target.pid() && !credentials.is_root() {
+            let target = target.credentials();
+            let uid = credentials.users.real;
+            let gid = credentials.groups.real;
+            if [target.users.real, target.users.effective, target.users.saved] != [uid; 3]
+                || [target.groups.real, target.groups.effective, target.groups.saved] != [gid; 3]
+            {
+                return Err(Errno::Permission);
+            }
+        }
+        target.update_descriptor_limit(new, credentials.is_root(), |old| {
             if old_limit != 0 {
                 let mut bytes = [0; 16];
                 bytes[..8].copy_from_slice(&(old.soft as u64).to_ne_bytes());

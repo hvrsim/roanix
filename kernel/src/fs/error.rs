@@ -45,6 +45,10 @@ pub enum Error {
     FileTooLarge,
     /// The requested access mode is not permitted.
     PermissionDenied,
+    /// The operation requires ownership or privilege.
+    OperationNotPermitted,
+    /// The file is mapped for shared writes.
+    TextBusy,
     /// The filesystem is read-only.
     ReadOnly,
     /// An open file does not permit the requested operation.
@@ -80,6 +84,8 @@ impl fmt::Display for Error {
             Self::NoSpace => "no space left",
             Self::FileTooLarge => "file too large",
             Self::PermissionDenied => "permission denied",
+            Self::OperationNotPermitted => "operation not permitted",
+            Self::TextBusy => "text file busy",
             Self::ReadOnly => "read-only filesystem",
             Self::BadFileDescriptor => "bad file descriptor",
             Self::OutOfMemory => "out of memory",

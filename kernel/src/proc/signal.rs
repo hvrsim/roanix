@@ -610,6 +610,17 @@ pub(crate) fn kill(selector: i64, signal: i32) -> Result<()> {
     if targets.is_empty() {
         return Err(Error::NoSuchProcess);
     }
+    let credentials = current.credentials();
+    let mut targets = targets
+        .into_iter()
+        .filter(|target| {
+            credentials.may_signal(&target.credentials())
+                || (signal == Some(SIGCONT) && current.session() == target.session())
+        })
+        .peekable();
+    if targets.peek().is_none() {
+        return Err(Error::PermissionDenied);
+    }
     let Some(signal) = signal else {
         return Ok(());
     };
@@ -620,7 +631,7 @@ pub(crate) fn kill(selector: i64, signal: i32) -> Result<()> {
                 signal,
                 code: SI_USER,
                 sender_pid: current.pid() as u32,
-                sender_uid: 0,
+                sender_uid: credentials.users.real,
                 synchronous: false,
             },
         );
@@ -654,7 +665,7 @@ pub(crate) fn kill_thread(pid: usize, tid: usize, signal: i32) -> Result<()> {
             signal,
             code: SI_TKILL,
             sender_pid: current.pid() as u32,
-            sender_uid: 0,
+            sender_uid: current.credentials().users.real,
             synchronous: false,
         },
     );

@@ -681,7 +681,7 @@ new file mode 100644
 index 0000000..3529029
 --- /dev/null
 +++ mlibc-workdir/sysdeps/roanix/generic/sysdeps.cpp
-@@ -0,0 +1,1716 @@
+@@ -0,0 +1,1788 @@
 +#include <dirent.h>
 +#include <errno.h>
 +#include <fcntl.h>
@@ -816,8 +816,8 @@ index 0000000..3529029
 +    target->st_ino = source.inode;
 +    target->st_mode = source.mode | file_type(source.kind);
 +    target->st_nlink = source.links;
-+    target->st_uid = 0;
-+    target->st_gid = 0;
++    target->st_uid = source.uid;
++    target->st_gid = source.gid;
 +    target->st_size = source.size;
 +    target->st_blksize = 4096;
 +    target->st_blocks = (source.size + 511) / 512;
@@ -1354,13 +1354,13 @@ index 0000000..3529029
 +    long result;
 +    if (target == mlibc::fsfd_target::fd) {
 +        result = roanix_syscall4(
-+            ROANIX_SYS_FILE_STATAT, fd, as_word(""), AT_EMPTY_PATH | (1U << 31), as_word(&source));
++            ROANIX_SYS_FILE_STATAT, fd, as_word(""), AT_EMPTY_PATH | (1U << 30), as_word(&source));
 +    } else if (target == mlibc::fsfd_target::path) {
 +        result = roanix_syscall4(
 +            ROANIX_SYS_FILE_STATAT,
 +            AT_FDCWD,
 +            as_word(path),
-+            static_cast<unsigned>(flags) | (1U << 31),
++            static_cast<unsigned>(flags) | (1U << 30),
 +            as_word(&source)
 +        );
 +    } else if (target == mlibc::fsfd_target::fd_path) {
@@ -1368,7 +1368,7 @@ index 0000000..3529029
 +            ROANIX_SYS_FILE_STATAT,
 +            fd,
 +            as_word(path),
-+            static_cast<unsigned>(flags) | (1U << 31),
++            static_cast<unsigned>(flags) | (1U << 30),
 +            as_word(&source)
 +        );
 +    } else {
@@ -1684,37 +1684,109 @@ index 0000000..3529029
 +    return syscall_error(roanix_syscall3(ROANIX_SYS_SCHED_SETAFFINITY, pid, size, as_word(mask)));
 +}
 +
-+gid_t Sysdeps<GetGid>::operator()() { return 0; }
-+gid_t Sysdeps<GetEgid>::operator()() { return 0; }
-+uid_t Sysdeps<GetUid>::operator()() { return 0; }
-+uid_t Sysdeps<GetEuid>::operator()() { return 0; }
++namespace {
++struct ProcessIds { uint32_t real, effective, saved; };
++
++int get_ids(unsigned which, ProcessIds &ids) {
++    return syscall_error(roanix_syscall2(ROANIX_SYS_PROCESS_GET_IDS, which, as_word(&ids)));
++}
++} // namespace
++
++gid_t Sysdeps<GetGid>::operator()() {
++    ProcessIds ids{};
++    get_ids(1, ids);
++    return ids.real;
++}
++
++gid_t Sysdeps<GetEgid>::operator()() {
++    ProcessIds ids{};
++    get_ids(1, ids);
++    return ids.effective;
++}
++
++uid_t Sysdeps<GetUid>::operator()() {
++    ProcessIds ids{};
++    get_ids(0, ids);
++    return ids.real;
++}
++
++uid_t Sysdeps<GetEuid>::operator()() {
++    ProcessIds ids{};
++    get_ids(0, ids);
++    return ids.effective;
++}
 +
 +int Sysdeps<GetGroups>::operator()(size_t size, gid_t *list, int *result) {
-+    if (size && list)
-+        list[0] = 0;
-+    *result = 1;
++    long count = roanix_syscall2(ROANIX_SYS_PROCESS_GETGROUPS, size, as_word(list));
++    if (int error = syscall_error(count))
++        return error;
++    *result = static_cast<int>(count);
 +    return 0;
 +}
 +
++int Sysdeps<SetGroups>::operator()(size_t size, const gid_t *list) {
++    return syscall_error(roanix_syscall2(ROANIX_SYS_PROCESS_SETGROUPS, size, as_word(list)));
++}
++
 +int Sysdeps<GetResuid>::operator()(uid_t *real, uid_t *effective, uid_t *saved) {
-+    *real = *effective = *saved = 0;
++    ProcessIds ids;
++    if (int error = get_ids(0, ids))
++        return error;
++    *real = ids.real;
++    *effective = ids.effective;
++    *saved = ids.saved;
 +    return 0;
 +}
 +
 +int Sysdeps<GetResgid>::operator()(gid_t *real, gid_t *effective, gid_t *saved) {
-+    *real = *effective = *saved = 0;
++    ProcessIds ids;
++    if (int error = get_ids(1, ids))
++        return error;
++    *real = ids.real;
++    *effective = ids.effective;
++    *saved = ids.saved;
 +    return 0;
 +}
 +
-+// The native kernel currently has one fixed root identity. Accept requests
-+// that preserve it; never report a successful change to an unsupported ID.
-+int Sysdeps<SetResuid>::operator()(uid_t real, uid_t effective, uid_t saved) {
-+    auto unchanged = [](uid_t id) { return id == 0 || id == static_cast<uid_t>(-1); };
-+    return unchanged(real) && unchanged(effective) && unchanged(saved) ? 0 : EOPNOTSUPP;
++int Sysdeps<SetUid>::operator()(uid_t id) {
++    return syscall_error(roanix_syscall2(ROANIX_SYS_PROCESS_SET_ID, 0, id));
 +}
++
++int Sysdeps<SetGid>::operator()(gid_t id) {
++    return syscall_error(roanix_syscall2(ROANIX_SYS_PROCESS_SET_ID, 1, id));
++}
++
++int Sysdeps<SetEuid>::operator()(uid_t id) {
++    if (id == static_cast<uid_t>(-1))
++        return EINVAL;
++    return Sysdeps<SetResuid>{}(-1, id, -1);
++}
++
++int Sysdeps<SetEgid>::operator()(gid_t id) {
++    if (id == static_cast<gid_t>(-1))
++        return EINVAL;
++    return Sysdeps<SetResgid>{}(-1, id, -1);
++}
++
++int Sysdeps<SetReuid>::operator()(uid_t real, uid_t effective) {
++    return syscall_error(roanix_syscall3(ROANIX_SYS_PROCESS_SET_RE_IDS, 0, real, effective));
++}
++
++int Sysdeps<SetRegid>::operator()(gid_t real, gid_t effective) {
++    return syscall_error(roanix_syscall3(ROANIX_SYS_PROCESS_SET_RE_IDS, 1, real, effective));
++}
++
++int Sysdeps<SetResuid>::operator()(uid_t real, uid_t effective, uid_t saved) {
++    return syscall_error(roanix_syscall4(ROANIX_SYS_PROCESS_SET_RES_IDS, 0, real, effective, saved));
++}
++
 +int Sysdeps<SetResgid>::operator()(gid_t real, gid_t effective, gid_t saved) {
-+    auto unchanged = [](gid_t id) { return id == 0 || id == static_cast<gid_t>(-1); };
-+    return unchanged(real) && unchanged(effective) && unchanged(saved) ? 0 : EOPNOTSUPP;
++    return syscall_error(roanix_syscall4(ROANIX_SYS_PROCESS_SET_RES_IDS, 1, real, effective, saved));
++}
++
++int Sysdeps<Fchownat>::operator()(int fd, const char *path, uid_t uid, gid_t gid, int flags) {
++    return syscall_error(roanix_syscall5(
++        ROANIX_SYS_FILE_FCHOWNAT, fd, as_word(path), uid, gid, flags));
 +}
 +
 +int Sysdeps<Prlimit>::operator()(pid_t pid, int resource, const struct rlimit *new_limit, struct rlimit *old_limit) {
@@ -2487,7 +2559,7 @@ new file mode 100644
 index 0000000..bb243ff
 --- /dev/null
 +++ mlibc-workdir/sysdeps/roanix/include/mlibc/sysdeps.hpp
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,191 @@
 +#pragma once
 +
 +#include <mlibc/sysdep-signatures.hpp>
@@ -2604,6 +2676,14 @@ index 0000000..bb243ff
 +    GetEgid,
 +    GetUid,
 +    GetEuid,
++    SetUid,
++    SetGid,
++    SetEuid,
++    SetEgid,
++    SetReuid,
++    SetRegid,
++    SetGroups,
++    Fchownat,
 +    GetGroups,
 +    GetResuid,
 +    GetResgid,
@@ -2713,7 +2793,7 @@ new file mode 100644
 index 0000000..c2ca371
 --- /dev/null
 +++ mlibc-workdir/sysdeps/roanix/include/roanix/syscall.h
-@@ -0,0 +1,322 @@
+@@ -0,0 +1,331 @@
 +#ifndef ROANIX_SYSCALL_H
 +#define ROANIX_SYSCALL_H
 +
@@ -2833,7 +2913,15 @@ index 0000000..c2ca371
 +    ROANIX_SYS_CLOCK_NANOSLEEP,
 +    ROANIX_SYS_SCHED_GETAFFINITY,
 +    ROANIX_SYS_SCHED_SETAFFINITY,
-+    ROANIX_SYS_MODULE_CONTROL
++    ROANIX_SYS_MODULE_CONTROL,
++    ROANIX_SYS_PROCESS_GET_IDS,
++    ROANIX_SYS_PROCESS_SET_ID,
++    ROANIX_SYS_PROCESS_SET_RES_IDS,
++    ROANIX_SYS_PROCESS_GETGROUPS,
++    ROANIX_SYS_PROCESS_SETGROUPS,
++    ROANIX_SYS_FILE_FCHOWN,
++    ROANIX_SYS_FILE_FCHOWNAT,
++    ROANIX_SYS_PROCESS_SET_RE_IDS,
 +};
 +
 +enum {
@@ -2870,7 +2958,8 @@ index 0000000..c2ca371
 +    int64_t accessed_ns;
 +    int64_t modified_ns;
 +    int64_t changed_ns;
-+    uint64_t rdev; /* Requested with statat bit 31. */
++    uint64_t rdev; /* Requested with statat bit 31 or bit 30. */
++    uint32_t uid, gid; /* Requested with statat bit 30. */
 +};
 +
 +/* Filesystem accounting uses the supplied block size, not host page units. */

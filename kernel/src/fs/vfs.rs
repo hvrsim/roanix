@@ -8,9 +8,12 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crate::sys::{
-    event::Event,
-    sync::{Once, RwLock},
+use crate::{
+    proc::credentials::Credentials,
+    sys::{
+        event::Event,
+        sync::{Once, RwLock},
+    },
 };
 
 use super::{
@@ -18,7 +21,9 @@ use super::{
     file::{FileRef, OpenFile, OpenFlags},
     location::{self, Key as LocationKey, Location},
     path::{self, MAX_SYMLINK_DEPTH},
-    vnode::{CreateKind, FileSystemRef, StatFs, Vnode, VnodeKey, VnodeKind},
+    vnode::{
+        CreateKind, FileSystemRef, Permissions, StatFs, Vnode, VnodeAttr, VnodeKey, VnodeKind,
+    },
 };
 
 static NEXT_MOUNT_ID: AtomicU64 = AtomicU64::new(1);
@@ -207,18 +212,18 @@ pub(crate) fn replace_root(filesystem: FileSystemRef, source: &[u8]) -> Result<(
 
 /// Looks up a path from the global root namespace.
 pub fn lookup(path: &[u8]) -> Result<Vnode> {
-    Ok(resolve(None, path, true)?.vnode)
+    Ok(resolve(&Credentials::ROOT, None, path, true)?.vnode)
 }
 
 /// Looks up a path without following a final symbolic link.
 pub fn lookup_nofollow(path: &[u8]) -> Result<Vnode> {
-    Ok(resolve(None, path, false)?.vnode)
+    Ok(resolve(&Credentials::ROOT, None, path, false)?.vnode)
 }
 
 /// Resolves a path inside a candidate filesystem before installing it as root.
 pub(super) fn lookup_in_filesystem(filesystem: &FileSystemRef, path: &[u8]) -> Result<Vnode> {
     let namespace = Namespace::new(filesystem.clone())?;
-    Ok(resolve_in(&namespace, None, path, true, false)?.vnode)
+    Ok(resolve_in(&Credentials::ROOT, &namespace, None, path, true, false)?.vnode)
 }
 
 /// Returns an anchor for the namespace root.
@@ -227,18 +232,24 @@ pub(crate) fn root_anchor() -> Result<PathAnchor> {
 }
 
 /// Resolves a path relative to a stable directory anchor.
-pub(crate) fn resolve_at(base: &PathAnchor, path: &[u8], follow_final: bool) -> Result<PathAnchor> {
-    resolve(Some(base), path, follow_final)
+pub(crate) fn resolve_at(
+    credentials: &Credentials,
+    base: &PathAnchor,
+    path: &[u8],
+    follow_final: bool,
+) -> Result<PathAnchor> {
+    resolve(credentials, Some(base), path, follow_final)
 }
 
 /// Opens or creates a vnode and returns a shared open file description.
 pub fn open(path: &[u8], flags: OpenFlags, mode: u16) -> Result<FileRef> {
     let root = root_anchor()?;
-    open_at(&root, path, flags, mode)
+    open_at(&Credentials::ROOT, &root, path, flags, mode)
 }
 
 /// Opens or creates a vnode relative to a stable directory anchor.
 pub(crate) fn open_at(
+    credentials: &Credentials,
     base: &PathAnchor,
     path: &[u8],
     flags: OpenFlags,
@@ -259,7 +270,8 @@ pub(crate) fn open_at(
     // Registration must be atomic with respect to unlink and rename.
     let mutation = super::namespace::mutation();
     let follow_final = !flags.contains(OpenFlags::NOFOLLOW);
-    let (anchor, created) = match resolve_tracked(Some(base), path, follow_final, true) {
+    let (anchor, created) = match resolve_tracked(credentials, Some(base), path, follow_final, true)
+    {
         Ok(resolved) => {
             if flags.contains(OpenFlags::CREATE | OpenFlags::EXCLUSIVE) {
                 return Err(Error::AlreadyExists);
@@ -267,16 +279,19 @@ pub(crate) fn open_at(
             (resolved, false)
         }
         Err(Error::NotFound) if flags.contains(OpenFlags::CREATE) => {
-            let (directory, parent) = resolve_parent(Some(base), path)?;
+            let (directory, parent) = resolve_parent(credentials, Some(base), path)?;
             // A trailing separator names a directory, so it can never create a
             // regular file.
             if parent.trailing_slash {
                 return Err(Error::IsDirectory);
             }
-            match directory
-                .vnode
-                .create(parent.name, CreateKind::Regular, mode)
-            {
+            match create_child(
+                credentials,
+                &directory.vnode,
+                parent.name,
+                CreateKind::Regular,
+                mode,
+            ) {
                 Ok(vnode) => (
                     PathAnchor {
                         location: Some(location::retain(
@@ -290,15 +305,7 @@ pub(crate) fn open_at(
                     true,
                 ),
                 Err(Error::AlreadyExists) if !flags.contains(OpenFlags::EXCLUSIVE) => (
-                    PathAnchor {
-                        location: Some(location::retain(
-                            tracked_location(&directory)?,
-                            location_key(&directory, parent.name),
-                            directory.vnode.lookup(parent.name)?.key(),
-                        )),
-                        vnode: directory.vnode.lookup(parent.name)?,
-                        mount: directory.mount,
-                    },
+                    resolve_tracked(credentials, Some(base), path, follow_final, true)?,
                     false,
                 ),
                 Err(error) => return Err(error),
@@ -322,8 +329,17 @@ pub(crate) fn open_at(
     }
     // A file created by this call is accessible regardless of the mode it was
     // created with, matching the POSIX open description.
-    if !created {
-        check_access(vnode, flags)?;
+    if !created && !flags.contains(OpenFlags::PATH) {
+        let requested = if flags.contains(OpenFlags::READ) {
+            READ
+        } else {
+            0
+        } | if flags.contains(OpenFlags::WRITE) {
+            WRITE
+        } else {
+            0
+        };
+        check_access(credentials, vnode, requested)?;
     }
 
     drop(mutation);
@@ -334,108 +350,140 @@ pub(crate) fn open_at(
 pub fn create_file(path: &[u8], mode: u16) -> Result<Vnode> {
     let _mutation = super::namespace::mutation();
     let root = root_anchor()?;
-    let (directory, parent) = resolve_parent(Some(&root), path)?;
+    let (directory, parent) = resolve_parent(&Credentials::ROOT, Some(&root), path)?;
     if parent.trailing_slash {
         return Err(Error::IsDirectory);
     }
-    directory
-        .vnode
-        .create(parent.name, CreateKind::Regular, mode)
+    create_child(
+        &Credentials::ROOT,
+        &directory.vnode,
+        parent.name,
+        CreateKind::Regular,
+        mode,
+    )
 }
 
 /// Creates an empty directory.
 pub fn create_dir(path: &[u8], mode: u16) -> Result<Vnode> {
     let root = root_anchor()?;
-    create_dir_at(&root, path, mode)
+    create_dir_at(&Credentials::ROOT, &root, path, mode)
 }
 
 /// Creates an empty regular file directly below a stable directory anchor.
 pub(crate) fn create_file_at(base: &PathAnchor, name: &[u8], mode: u16) -> Result<Vnode> {
     let _mutation = super::namespace::mutation();
-    base.vnode().create(name, CreateKind::Regular, mode)
+    base.vnode()
+        .create(name, CreateKind::Regular, Permissions::root(mode))
 }
 
 /// Creates a socket rendezvous inode and retains its mount location.
 pub(crate) fn create_socket_at(
+    credentials: &Credentials,
     base: &PathAnchor,
     path: &[u8],
     mode: u16,
 ) -> Result<(Vnode, PathAnchor)> {
     let _mutation = super::namespace::mutation();
-    let (directory, parent) = resolve_parent(Some(base), path)?;
+    let (directory, parent) = resolve_parent(credentials, Some(base), path)?;
     if parent.trailing_slash {
         return Err(Error::NotDirectory);
     }
-    let attributes = directory.vnode.getattr()?;
-    if attributes.mode & 0o222 == 0 || attributes.mode & 0o111 == 0 {
-        return Err(Error::PermissionDenied);
-    }
-    let node = directory
-        .vnode
-        .create(parent.name, CreateKind::Socket, mode)?;
+    let node = create_child(
+        credentials,
+        &directory.vnode,
+        parent.name,
+        CreateKind::Socket,
+        mode,
+    )?;
     Ok((node, directory))
 }
 
 /// Creates a FIFO under a retained directory anchor.
-pub(crate) fn create_fifo_at(base: &PathAnchor, path: &[u8], mode: u16) -> Result<Vnode> {
+pub(crate) fn create_fifo_at(
+    credentials: &Credentials,
+    base: &PathAnchor,
+    path: &[u8],
+    mode: u16,
+) -> Result<Vnode> {
     let _mutation = super::namespace::mutation();
-    let (directory, parent) = resolve_parent(Some(base), path)?;
+    let (directory, parent) = resolve_parent(credentials, Some(base), path)?;
     if parent.trailing_slash {
         return Err(Error::NotDirectory);
     }
-    let attrs = directory.vnode.getattr()?;
-    if attrs.mode & 0o222 == 0 || attrs.mode & 0o111 == 0 {
-        return Err(Error::PermissionDenied);
-    }
-    directory.vnode.create(parent.name, CreateKind::Fifo, mode)
+    create_child(
+        credentials,
+        &directory.vnode,
+        parent.name,
+        CreateKind::Fifo,
+        mode,
+    )
 }
 
 /// Creates an empty directory directly below a stable directory anchor.
-pub(crate) fn create_dir_at(base: &PathAnchor, path: &[u8], mode: u16) -> Result<Vnode> {
+pub(crate) fn create_dir_at(
+    credentials: &Credentials,
+    base: &PathAnchor,
+    path: &[u8],
+    mode: u16,
+) -> Result<Vnode> {
     let _mutation = super::namespace::mutation();
     // Existing names, including mount roots and dot components, fail before
     // asking a read-only backend to create anything. Backends still arbitrate
     // concurrent creators after this lookup.
-    match resolve(Some(base), path, false) {
+    match resolve(credentials, Some(base), path, false) {
         Ok(_) => return Err(Error::AlreadyExists),
         Err(Error::NotFound) => {}
         Err(error) => return Err(error),
     }
-    let (directory, parent) = resolve_parent(Some(base), path)?;
-    directory
-        .vnode
-        .create(parent.name, CreateKind::Directory, mode)
+    let (directory, parent) = resolve_parent(credentials, Some(base), path)?;
+    create_child(
+        credentials,
+        &directory.vnode,
+        parent.name,
+        CreateKind::Directory,
+        mode,
+    )
 }
 
 /// Creates a symbolic link.
 pub fn symlink(target: &[u8], path: &[u8]) -> Result<Vnode> {
     let root = root_anchor()?;
-    symlink_at(target, &root, path)
+    symlink_at(&Credentials::ROOT, target, &root, path)
 }
 
 /// Creates a symbolic link relative to a stable directory anchor.
-pub(crate) fn symlink_at(target: &[u8], base: &PathAnchor, path: &[u8]) -> Result<Vnode> {
+pub(crate) fn symlink_at(
+    credentials: &Credentials,
+    target: &[u8],
+    base: &PathAnchor,
+    path: &[u8],
+) -> Result<Vnode> {
     let _mutation = super::namespace::mutation();
-    let (directory, parent) = resolve_parent(Some(base), path)?;
+    let (directory, parent) = resolve_parent(credentials, Some(base), path)?;
     // A symbolic link is not a directory, so a trailing separator cannot name
     // the object being created.
     if parent.trailing_slash {
         return Err(Error::NotDirectory);
     }
     path::validate_symlink_target(target)?;
-    directory
-        .vnode
-        .create(parent.name, CreateKind::Symlink(copy_bytes(target)?), 0o777)
+    create_child(
+        credentials,
+        &directory.vnode,
+        parent.name,
+        CreateKind::Symlink(copy_bytes(target)?),
+        0o777,
+    )
 }
 
 /// Adds a hard link to an existing non-directory vnode.
 pub fn link(existing: &[u8], new_path: &[u8]) -> Result<()> {
     let root = root_anchor()?;
-    link_at(&root, existing, true, &root, new_path)
+    link_at(&Credentials::ROOT, &root, existing, true, &root, new_path)
 }
 
 /// Adds a hard link using independently anchored source and destination paths.
 pub(crate) fn link_at(
+    credentials: &Credentials,
     existing_base: &PathAnchor,
     existing: &[u8],
     follow_existing: bool,
@@ -446,36 +494,46 @@ pub(crate) fn link_at(
     let target = if existing.is_empty() {
         existing_base.clone()
     } else {
-        resolve(Some(existing_base), existing, follow_existing)?
+        resolve(credentials, Some(existing_base), existing, follow_existing)?
     };
     if target.vnode.kind() == VnodeKind::Directory {
         return Err(Error::PermissionDenied);
     }
-    let (directory, parent) = resolve_parent(Some(new_base), new_path)?;
+    let (directory, parent) = resolve_parent(credentials, Some(new_base), new_path)?;
     if parent.trailing_slash {
         return Err(Error::NotDirectory);
     }
     if target.mount.id != directory.mount.id {
         return Err(Error::CrossDevice);
     }
+    check_access(credentials, &directory.vnode, WRITE | SEARCH)?;
     directory.vnode.link(parent.name, &target.vnode)
 }
 
 /// Removes a non-directory path.
 pub fn unlink(path: &[u8]) -> Result<()> {
     let root = root_anchor()?;
-    unlink_at(&root, path, false)
+    unlink_at(&Credentials::ROOT, &root, path, false)
 }
 
 /// Removes a path relative to a stable directory anchor.
-pub(crate) fn unlink_at(base: &PathAnchor, path: &[u8], remove_directory: bool) -> Result<()> {
+pub(crate) fn unlink_at(
+    credentials: &Credentials,
+    base: &PathAnchor,
+    path: &[u8],
+    remove_directory: bool,
+) -> Result<()> {
     let _topology = super::namespace::topology();
     let namespace = namespace()?;
-    let (directory, parent) = resolve_parent(Some(base), path)?;
-    // The target is resolved only when a check needs it, so an ordinary removal
-    // costs a single directory lookup inside the filesystem.
-    if parent.trailing_slash || COVERED_MOUNTS.load(Ordering::Acquire) != 0 {
+    let (directory, parent) = resolve_parent(credentials, Some(base), path)?;
+    let attributes = directory.vnode.getattr()?;
+    check_mode(credentials, attributes, WRITE | SEARCH)?;
+    if parent.trailing_slash
+        || attributes.mode & 0o1000 != 0
+        || COVERED_MOUNTS.load(Ordering::Acquire) != 0
+    {
         let target = directory.vnode.lookup(parent.name)?;
+        check_sticky(credentials, attributes, &target)?;
         // A trailing separator names a directory; removing a non-directory
         // through such a path is a type mismatch rather than a missing entry.
         if parent.trailing_slash && target.kind() != VnodeKind::Directory {
@@ -500,17 +558,18 @@ pub(crate) fn unlink_at(base: &PathAnchor, path: &[u8], remove_directory: bool) 
 /// Removes an empty directory.
 pub fn remove_dir(path: &[u8]) -> Result<()> {
     let root = root_anchor()?;
-    unlink_at(&root, path, true)
+    unlink_at(&Credentials::ROOT, &root, path, true)
 }
 
 /// Atomically renames or replaces a path within one filesystem.
 pub fn rename(source: &[u8], target: &[u8]) -> Result<()> {
     let root = root_anchor()?;
-    rename_at(&root, source, &root, target)
+    rename_at(&Credentials::ROOT, &root, source, &root, target)
 }
 
 /// Atomically renames paths using independently anchored directories.
 pub(crate) fn rename_at(
+    credentials: &Credentials,
     source_base: &PathAnchor,
     source: &[u8],
     target_base: &PathAnchor,
@@ -518,18 +577,26 @@ pub(crate) fn rename_at(
 ) -> Result<()> {
     let _topology = super::namespace::topology();
     let namespace = namespace()?;
-    let (source_directory, source_parent) = resolve_parent(Some(source_base), source)?;
-    let (target_directory, target_parent) = resolve_parent(Some(target_base), target)?;
+    let (source_directory, source_parent) = resolve_parent(credentials, Some(source_base), source)?;
+    let (target_directory, target_parent) = resolve_parent(credentials, Some(target_base), target)?;
     if source_directory.mount.id != target_directory.mount.id {
         return Err(Error::CrossDevice);
     }
 
+    let source_attrs = source_directory.vnode.getattr()?;
+    let target_attrs = target_directory.vnode.getattr()?;
+    check_mode(credentials, source_attrs, WRITE | SEARCH)?;
+    check_mode(credentials, target_attrs, WRITE | SEARCH)?;
     let source_vnode = source_directory.vnode.lookup(source_parent.name)?;
+    check_sticky(credentials, source_attrs, &source_vnode)?;
     let target_vnode = match target_directory.vnode.lookup(target_parent.name) {
         Ok(vnode) => Some(vnode),
         Err(Error::NotFound) => None,
         Err(error) => return Err(error),
     };
+    if let Some(node) = &target_vnode {
+        check_sticky(credentials, target_attrs, node)?;
+    }
     if source_parent.trailing_slash && source_vnode.kind() != VnodeKind::Directory {
         return Err(Error::NotDirectory);
     }
@@ -594,10 +661,10 @@ pub(crate) fn mount_with_source(
 ) -> Result<MountId> {
     let _topology = super::namespace::topology();
     let namespace = namespace()?;
-    let (parent, split) = resolve_parent(None, path)?;
+    let (parent, split) = resolve_parent(&Credentials::ROOT, None, path)?;
     let mut covered = parent.vnode.lookup(split.name)?;
     let parent_mount = if covered.kind() == VnodeKind::Symlink {
-        let target = resolve(None, path, true)?;
+        let target = resolve(&Credentials::ROOT, None, path, true)?;
         if target.vnode.key() == target.mount.root.key() {
             return Err(Error::Busy);
         }
@@ -826,7 +893,7 @@ fn directory_path(mut anchor: PathAnchor) -> Result<Vec<u8>> {
 pub fn unmount(path: &[u8], follow_final: bool) -> Result<()> {
     let _topology = super::namespace::topology();
     let namespace = namespace()?;
-    let anchor = resolve(None, path, follow_final)?;
+    let anchor = resolve(&Credentials::ROOT, None, path, follow_final)?;
     let mut state = namespace.state.write();
     // Only the root of a covering mount is a mount point; anything else is not
     // something that can be detached.
@@ -866,7 +933,10 @@ pub fn unmount(path: &[u8], follow_final: bool) -> Result<()> {
 
 /// Returns filesystem statistics for the mount containing `path`.
 pub fn statfs(path: &[u8]) -> Result<StatFs> {
-    Ok(resolve(None, path, true)?.mount.filesystem.statfs())
+    Ok(resolve(&Credentials::ROOT, None, path, true)?
+        .mount
+        .filesystem
+        .statfs())
 }
 
 /// Flushes every filesystem currently present in the namespace.
@@ -897,51 +967,139 @@ fn namespace() -> Result<&'static Namespace> {
     NAMESPACE.get().ok_or(Error::Io)
 }
 
-/// Rejects an access mode the vnode permission bits do not grant.
-///
-/// There is no per-process credential, so a mode bit set in any of the three
-/// permission triads grants the corresponding access.
-fn check_access(vnode: &Vnode, flags: OpenFlags) -> Result<()> {
-    let mode = vnode.getattr()?.mode;
-    if flags.contains(OpenFlags::READ) && mode & 0o444 == 0 {
-        return Err(Error::PermissionDenied);
+pub(crate) const SEARCH: u16 = 1;
+pub(crate) const WRITE: u16 = 2;
+pub(crate) const READ: u16 = 4;
+
+pub(crate) fn check_access(credentials: &Credentials, vnode: &Vnode, requested: u16) -> Result<()> {
+    check_mode(credentials, vnode.getattr()?, requested)
+}
+
+pub(crate) fn check_mode(
+    credentials: &Credentials,
+    attrs: VnodeAttr,
+    requested: u16,
+) -> Result<()> {
+    if mode_allows(
+        credentials,
+        attrs.uid,
+        attrs.gid,
+        attrs.mode,
+        attrs.kind,
+        requested,
+    ) {
+        Ok(())
+    } else {
+        Err(Error::PermissionDenied)
     }
-    if flags.contains(OpenFlags::WRITE) && mode & 0o222 == 0 {
-        return Err(Error::PermissionDenied);
+}
+
+pub(crate) fn mode_allows(
+    credentials: &Credentials,
+    uid: u32,
+    gid: u32,
+    mode: u16,
+    kind: VnodeKind,
+    requested: u16,
+) -> bool {
+    if credentials.is_root() {
+        return requested & SEARCH == 0 || kind == VnodeKind::Directory || mode & 0o111 != 0;
+    }
+    let shift = if credentials.users.effective == uid {
+        6
+    } else if credentials.in_group(gid) {
+        3
+    } else {
+        0
+    };
+    ((mode >> shift) & requested) == requested
+}
+
+fn check_sticky(credentials: &Credentials, directory: VnodeAttr, child: &Vnode) -> Result<()> {
+    if directory.mode & 0o1000 != 0
+        && !credentials.is_root()
+        && credentials.users.effective != directory.uid
+        && credentials.users.effective != child.getattr()?.uid
+    {
+        return Err(Error::OperationNotPermitted);
     }
     Ok(())
 }
 
-/// Rejects traversal through a directory that grants no search permission.
-fn check_search(directory: &Vnode) -> Result<()> {
-    if directory.getattr()?.mode & 0o111 == 0 {
+fn create_child(
+    credentials: &Credentials,
+    directory: &Vnode,
+    name: &[u8],
+    kind: CreateKind,
+    mode: u16,
+) -> Result<Vnode> {
+    if directory.kind() != VnodeKind::Directory {
+        return Err(Error::NotDirectory);
+    }
+    let attrs = directory.getattr()?;
+    check_mode(credentials, attrs, WRITE | SEARCH)?;
+    let mut permissions = Permissions {
+        mode: mode & 0o7777,
+        uid: credentials.users.effective,
+        gid: credentials.groups.effective,
+    };
+    if attrs.mode & 0o2000 != 0 {
+        permissions.gid = attrs.gid;
+    }
+    if !credentials.is_root() && !credentials.in_group(permissions.gid) {
+        permissions.mode &= !0o2000;
+    }
+    if attrs.mode & 0o2000 != 0 && matches!(kind, CreateKind::Directory) {
+        permissions.mode |= 0o2000;
+    }
+    directory.create(name, kind, permissions)
+}
+
+pub(crate) fn open_executable(
+    credentials: &Credentials,
+    base: &PathAnchor,
+    path: &[u8],
+) -> Result<FileRef> {
+    let mutation = super::namespace::mutation();
+    let anchor = resolve_tracked(credentials, Some(base), path, true, true)?;
+    if anchor.vnode.kind() != VnodeKind::Regular {
         return Err(Error::PermissionDenied);
     }
-    Ok(())
+    check_access(credentials, &anchor.vnode, SEARCH)?;
+    drop(mutation);
+    OpenFile::new(anchor, OpenFlags::READ)
 }
 
 fn resolve_parent<'a>(
+    credentials: &Credentials,
     base: Option<&PathAnchor>,
     path: &'a [u8],
 ) -> Result<(PathAnchor, path::ParentPath<'a>)> {
     let parent = path::split_parent(path)?;
-    Ok((resolve(base, parent.parent, true)?, parent))
+    Ok((resolve(credentials, base, parent.parent, true)?, parent))
 }
 
-fn resolve(base: Option<&PathAnchor>, path: &[u8], follow_final: bool) -> Result<PathAnchor> {
-    resolve_tracked(base, path, follow_final, false)
+fn resolve(
+    credentials: &Credentials,
+    base: Option<&PathAnchor>,
+    path: &[u8],
+    follow_final: bool,
+) -> Result<PathAnchor> {
+    resolve_tracked(credentials, base, path, follow_final, false)
 }
 
 fn resolve_tracked(
+    credentials: &Credentials,
     base: Option<&PathAnchor>,
     path: &[u8],
     follow_final: bool,
     track: bool,
 ) -> Result<PathAnchor> {
-    resolve_in(namespace()?, base, path, follow_final, track)
+    resolve_in(credentials, namespace()?, base, path, follow_final, track)
 }
 
 fn resolve_in(
+    credentials: &Credentials,
     namespace: &Namespace,
     base: Option<&PathAnchor>,
     path: &[u8],
@@ -983,7 +1141,7 @@ fn resolve_in(
         if current.vnode.kind() != VnodeKind::Directory {
             return Err(Error::NotDirectory);
         }
-        check_search(&current.vnode)?;
+        check_access(credentials, &current.vnode, SEARCH)?;
         if component == b"." {
             continue;
         }
@@ -1043,8 +1201,11 @@ fn resolve_in(
         }
     }
 
-    if require_directory && current.vnode.kind() != VnodeKind::Directory {
-        return Err(Error::NotDirectory);
+    if require_directory {
+        if current.vnode.kind() != VnodeKind::Directory {
+            return Err(Error::NotDirectory);
+        }
+        check_access(credentials, &current.vnode, SEARCH)?;
     }
     Ok(current)
 }

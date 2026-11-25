@@ -1,7 +1,7 @@
 #! /bin/sh
 
 version=257
-revision=33
+revision=35
 tarball_url="https://github.com/systemd/systemd/archive/refs/tags/v${version}.tar.gz"
 tarball_blake2b="ada784bbad28f5bdcfb77d232f44d116b77f32df295aeb1b96416ebb37f7a702362fed5a4279d63602ca340687df2e257a917936a9bce12afe811e9f5181e328"
 imagedeps="build-essential python3-jinja2 gperf"
@@ -82,6 +82,8 @@ package() {
     for unit in "${recipe_dir}"/units/*; do
         install -Dm644 "$unit" "${dest_dir}/usr/lib/systemd/system/${unit##*/}"
     done
+    install -Dm644 "${recipe_dir}/80-roanix-usb-input.rules" \
+        "${dest_dir}/usr/lib/udev/rules.d/80-roanix-usb-input.rules"
     rm "${dest_dir}/usr/lib/systemd/system/default.target"
     ln -s roanix.target "${dest_dir}/usr/lib/systemd/system/default.target"
     install -Dm644 "${recipe_dir}/roanix.preset" \

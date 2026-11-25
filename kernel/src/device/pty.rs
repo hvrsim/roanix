@@ -12,11 +12,13 @@ use alloc::{collections::VecDeque, string::ToString, sync::Arc, vec::Vec};
 
 use crate::{
     fs::{
-        Error, IoctlContext, OpenFlags, PollEvents, Result,
+        Error, IoctlContext, OpenFlags, PollEvents, Result, Vnode,
         devfs::{self, DeviceNodeKind, DeviceNodeOps, OwnerId, read_windows, write_windows},
+        vfs,
     },
     mem::{IoSink, IoSource},
-    sys::{event::Event, smp::IrqSpinLock},
+    proc::{self, credentials::Credentials},
+    sys::{event::Event, smp::IrqSpinLock, sync::Once},
 };
 
 use super::tty::{self, ConsoleBackend, SerialSettings, Tty};
@@ -30,6 +32,7 @@ const RING_CAPACITY: usize = 64 * 1024;
 struct SlotState {
     /// Whether a master owns this slot or is allocating its queues.
     reserved: bool,
+    generation: u64,
     /// Whether the reserved master is ready for I/O.
     master_open: bool,
     /// Whether the slave has opened during this master's lifetime.
@@ -49,6 +52,7 @@ impl SlotState {
     const fn new() -> Self {
         Self {
             reserved: false,
+            generation: 0,
             master_open: false,
             slave_seen: false,
             slave_opens: 0,
@@ -116,6 +120,7 @@ struct PtySlot {
     state: IrqSpinLock<SlotState>,
     /// Wakeups shared by both endpoints and the terminal input worker.
     events: SlotEvents,
+    slave: Once<Vnode>,
 }
 
 impl PtySlot {
@@ -124,6 +129,7 @@ impl PtySlot {
         Self {
             state: IrqSpinLock::new(SlotState::new()),
             events: SlotEvents::new(),
+            slave: Once::new(),
         }
     }
 }
@@ -247,6 +253,8 @@ impl Master {
 impl DeviceNodeOps for Master {
     /// Reserves a free slot and allocates its queues before exposing the master.
     fn open(&self, _flags: u32) -> Result<usize> {
+        let credentials =
+            proc::current().map_or(Credentials::ROOT, |process| process.credentials());
         for (index, slot) in SLOTS.iter().enumerate() {
             {
                 let mut state = slot.state.lock();
@@ -264,7 +272,21 @@ impl DeviceNodeOps for Master {
                 }
             };
 
+            let slave = slot
+                .slave
+                .get()
+                .expect("pty: master published before slaves");
+            if let Err(error) = devfs::reset_pty_permissions(
+                slave,
+                credentials.users.effective,
+                credentials.groups.effective,
+            ) {
+                slot.state.lock().reserved = false;
+                return Err(error);
+            }
+
             let mut state = slot.state.lock();
+            state.generation = state.generation.wrapping_add(1);
             state.master_open = true;
             state.slave_seen = false;
             state.slave_opens = 0;
@@ -423,9 +445,23 @@ struct SlaveBackend {
 
 impl ConsoleBackend for SlaveBackend {
     /// Opens an unlocked slave and signals the master that its peer is available.
-    fn open(&self) -> Result<()> {
+    fn open(&self, flags: OpenFlags) -> Result<()> {
+        let generation = self.slot.state.lock().generation;
+        let credentials =
+            proc::current().map_or(Credentials::ROOT, |process| process.credentials());
+        let slave = self.slot.slave.get().ok_or(Error::Io)?;
+        let requested = if flags.contains(OpenFlags::READ) {
+            vfs::READ
+        } else {
+            0
+        } | if flags.contains(OpenFlags::WRITE) {
+            vfs::WRITE
+        } else {
+            0
+        };
+        vfs::check_access(&credentials, slave, requested)?;
         let mut state = self.slot.state.lock();
-        if !state.active() || state.locked {
+        if !state.active() || state.locked || state.generation != generation {
             return Err(Error::Io);
         }
 
@@ -581,7 +617,7 @@ pub(super) fn init() -> crate::device::Result<()> {
             alloc::format!("/dev/pts/{name}").into_boxed_str(),
             38_400,
         )?;
-        devfs.create_device(
+        let slave = devfs.create_device(
             OwnerId::KERNEL,
             pts,
             name.as_bytes(),
@@ -589,6 +625,8 @@ pub(super) fn init() -> crate::device::Result<()> {
             0o620,
             tty,
         )?;
+        let slave = devfs.vnode(slave)?;
+        slot.slave.call_once(|| slave);
     }
 
     devfs.create_device(

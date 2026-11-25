@@ -287,15 +287,6 @@ impl OpenFile {
         self.vnode().getattr()
     }
 
-    /// Changes permission bits on the underlying vnode.
-    pub fn set_mode(&self, mode: u16) -> Result<()> {
-        self.io_context()?;
-        self.vnode().setattr(super::vnode::SetAttr {
-            mode: Some(mode),
-            ..Default::default()
-        })
-    }
-
     /// Returns requested events that are immediately ready.
     pub fn poll(&self, events: PollEvents) -> Result<PollEvents> {
         let Some(context) = self.file_context else {

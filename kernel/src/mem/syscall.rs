@@ -119,11 +119,17 @@ crate::syscall_handler! {
             if flags & MAP_PRIVATE != 0 || file.flags().contains(OpenFlags::WRITE) {
                 maximum |= VmProtection::WRITE;
             }
+            let shared_writer = if flags & MAP_SHARED != 0 && maximum.contains(VmProtection::WRITE) {
+                vnode.begin_shared_write().map_err(map_fs_error)?
+            } else {
+                None
+            };
             (
                 VmBacking::Object {
                     object,
                     offset: object_offset,
                     private: flags & MAP_PRIVATE != 0,
+                    shared_writer,
                 },
                 maximum,
             )

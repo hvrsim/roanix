@@ -117,7 +117,7 @@ impl Backend {
 
 impl ConsoleBackend for Backend {
     /// Opens the driver endpoint and takes a module lease for the file description.
-    fn open(&self) -> FsResult<()> {
+    fn open(&self, _flags: crate::fs::OpenFlags) -> FsResult<()> {
         // Keep the module's resources alive through the entire open, including
         // final line-discipline flushes and the matching backend close.
         if let Some(owner) = &self.owner {

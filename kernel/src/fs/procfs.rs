@@ -19,8 +19,8 @@ use core::{
 use super::{
     Error, OpenFlags, PollEvents, Result,
     vnode::{
-        CreateKind, DirEntry, FileSystem, FilesystemId, NodeId, SetAttr, StatFs, Vnode, VnodeAttr,
-        VnodeCache, VnodeKey, VnodeKind, VnodeOps,
+        CreateKind, DirEntry, FileSystem, FilesystemId, NodeId, Permissions, SetAttr, StatFs,
+        Vnode, VnodeAttr, VnodeCache, VnodeKey, VnodeKind, VnodeOps,
     },
 };
 use crate::{
@@ -180,15 +180,46 @@ impl ProcNode {
         self.filesystem.upgrade().ok_or(Error::Io)
     }
 
+    fn inspect<T>(
+        &self,
+        process: &proc::Process,
+        operation: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if matches!(
+            self.node,
+            Node::ProcessCmdline(_)
+                | Node::Executable(_)
+                | Node::Fds(_)
+                | Node::FdInfo(_)
+                | Node::FdLink(..)
+                | Node::DescriptorInfo(..)
+        ) && let Some(caller) = proc::current()
+            && caller.pid() != process.pid()
+        {
+            let caller = caller.credentials();
+            return process.with_credentials(|target| {
+                if caller.may_inspect(target) {
+                    operation()
+                } else {
+                    Err(Error::PermissionDenied)
+                }
+            });
+        }
+        operation()
+    }
+
     fn ensure_exists(&self) -> Result<()> {
         if let Some(pid) = self.node.process() {
             let process = proc::find(pid).ok_or(Error::NotFound)?;
-            if let Node::FdLink(_, fd) | Node::DescriptorInfo(_, fd) = self.node {
-                process.descriptor(fd).ok_or(Error::NotFound)?;
-            }
-            if matches!(self.node, Node::Executable(_)) {
-                process.executable().ok_or(Error::NotFound)?;
-            }
+            self.inspect(&process, || {
+                if let Node::FdLink(_, fd) | Node::DescriptorInfo(_, fd) = self.node {
+                    process.descriptor(fd).ok_or(Error::NotFound)?;
+                }
+                if matches!(self.node, Node::Executable(_)) {
+                    process.executable().ok_or(Error::NotFound)?;
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -203,7 +234,7 @@ impl ProcNode {
             }
             Node::ProcessCmdline(pid) => {
                 let process = proc::find(pid).ok_or(Error::NotFound)?;
-                return Ok(process.command_line().unwrap_or_default());
+                return self.inspect(&process, || Ok(process.command_line().unwrap_or_default()));
             }
             Node::Filesystems => Ok(
                 b"nodev\ttmpfs\nnodev\tdevfs\nnodev\tproc\nnodev\tsysfs\nnodev\tcgroup2\n\text4\n\tvfat\n"
@@ -216,15 +247,25 @@ impl ProcNode {
             Node::Mounts(_) => super::vfs::proc_mounts(false),
             Node::Status(pid) => {
                 let process = proc::find(pid).ok_or(Error::NotFound)?;
-                // Only fields backed by native process state are exposed. In
-                // particular, do not invent Linux capability or namespace state.
-                Ok(format!("Tgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t{}\n",
-                    process.parent_pid(), process.thread_count()).into_bytes())
+                let credentials = process.credentials();
+                let u = credentials.users;
+                let g = credentials.groups;
+                let mut status = format!(
+                    "Tgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nGroups:\t",
+                    process.parent_pid(), u.real, u.effective, u.saved, u.effective,
+                    g.real, g.effective, g.saved, g.effective,
+                );
+                use core::fmt::Write as _;
+                for gid in credentials.supplementary() {
+                    let _ = write!(status, "{gid} ");
+                }
+                let _ = writeln!(status, "\nThreads:\t{}", process.thread_count());
+                Ok(status.into_bytes())
             }
             Node::DescriptorInfo(pid, fd) => {
                 let process = proc::find(pid).ok_or(Error::NotFound)?;
                 let (descriptor, close_on_exec) =
-                    process.descriptor_info(fd).ok_or(Error::NotFound)?;
+                    self.inspect(&process, || process.descriptor_info(fd).ok_or(Error::NotFound))?;
                 let flags = super::syscall::descriptor_open_flags(&descriptor, close_on_exec);
                 let mut bytes = format!(
                     "pos:\t{}\nflags:\t{flags:o}\n",
@@ -325,6 +366,8 @@ impl VnodeOps for ProcNode {
         self.ensure_exists()?;
         let kind = self.node.kind();
         Ok(VnodeAttr {
+            uid: 0,
+            gid: 0,
             key: vnode.key(),
             kind,
             size: 0,
@@ -524,17 +567,18 @@ impl VnodeOps for ProcNode {
 
     fn file_link(&self, _vnode: &Vnode) -> Result<Option<super::FileRef>> {
         if let Node::Executable(pid) = self.node {
-            return proc::find(pid)
-                .and_then(|process| process.executable())
-                .map(Some)
-                .ok_or(Error::NotFound);
+            let process = proc::find(pid).ok_or(Error::NotFound)?;
+            return self.inspect(&process, || {
+                process.executable().map(Some).ok_or(Error::NotFound)
+            });
         }
         if let Node::FdLink(pid, fd) = self.node {
-            return match proc::find(pid).and_then(|process| process.descriptor(fd)) {
+            let process = proc::find(pid).ok_or(Error::NotFound)?;
+            return self.inspect(&process, || match process.descriptor(fd) {
                 Some(Descriptor::File(file)) => Ok(Some(file)),
                 Some(_) => Err(Error::Unsupported),
                 None => Err(Error::NotFound),
-            };
+            });
         }
         Ok(None)
     }
@@ -558,7 +602,7 @@ impl VnodeOps for ProcNode {
         _directory: &Vnode,
         _name: &[u8],
         _kind: CreateKind,
-        _mode: u16,
+        _permissions: Permissions,
     ) -> Result<Vnode> {
         Err(Error::ReadOnly)
     }

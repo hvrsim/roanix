@@ -91,6 +91,8 @@ pub enum VmBacking {
         offset: u64,
         /// Whether writes use a private anonymous overlay.
         private: bool,
+        /// Filesystem token retained by each copy of a potentially writable shared mapping.
+        shared_writer: Option<Arc<()>>,
     },
 }
 
@@ -161,6 +163,7 @@ pub struct VmMapEntry {
     end: u64,
     object: Option<Arc<VmObject>>,
     object_offset: u64,
+    shared_writer: Option<Arc<()>>,
     amap: Option<MapRef>,
     protection: VmProtection,
     maximum_protection: VmProtection,
@@ -237,6 +240,11 @@ impl VmMapEntry {
             && self.private == other.private
             && self.needs_copy == other.needs_copy
             && self.wired_count == other.wired_count
+            && match (&self.shared_writer, &other.shared_writer) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
             && match (&self.object, &other.object) {
                 (None, None) => true,
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -256,6 +264,7 @@ impl VmMapEntry {
             start,
             end,
             object: self.object.clone(),
+            shared_writer: self.shared_writer.clone(),
             object_offset: self
                 .object_offset
                 .checked_add(page_delta)
@@ -389,7 +398,7 @@ impl VmMap {
             backing,
         } = mapping;
         let length = checked_page_length(length)?;
-        let (object, object_offset, amap, private) = match backing {
+        let (object, object_offset, shared_writer, private) = match backing {
             VmBacking::Anonymous if inheritance == VmInheritance::Share => (
                 Some(VmObject::new(super::ObjectKind::Anonymous)),
                 0,
@@ -401,11 +410,12 @@ impl VmMap {
                 object,
                 offset,
                 private,
+                shared_writer,
             } => {
                 if !offset.is_multiple_of(PAGE_SIZE) {
                     return Err(Error::InvalidAddress);
                 }
-                (Some(object), offset / PAGE_SIZE, None, private)
+                (Some(object), offset / PAGE_SIZE, shared_writer, private)
             }
         };
         let start = self.reserve(placement, length)?;
@@ -414,7 +424,8 @@ impl VmMap {
             end: start + length,
             object,
             object_offset,
-            amap,
+            shared_writer,
+            amap: None,
             protection,
             maximum_protection,
             inheritance,

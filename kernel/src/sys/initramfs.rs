@@ -18,14 +18,19 @@ use core::{fmt, str};
 
 use log::debug;
 
-use crate::fs::{
-    self,
-    vfs::{self, PathAnchor},
+use crate::{
+    fs::{
+        self, SetAttr,
+        vfs::{self, PathAnchor},
+    },
+    proc::credentials::{Credentials, INVALID_ID},
 };
 
 const TAR_BLOCK_SIZE: usize = 512;
 const TAR_NAME_RANGE: core::ops::Range<usize> = 0..100;
 const TAR_MODE_RANGE: core::ops::Range<usize> = 100..108;
+const TAR_UID_RANGE: core::ops::Range<usize> = 108..116;
+const TAR_GID_RANGE: core::ops::Range<usize> = 116..124;
 const TAR_SIZE_RANGE: core::ops::Range<usize> = 124..136;
 const TAR_CHECKSUM_RANGE: core::ops::Range<usize> = 148..156;
 const TAR_TYPE_OFFSET: usize = 156;
@@ -100,6 +105,8 @@ enum EntryKind<'a> {
 struct Entry<'a> {
     path: String,
     mode: u16,
+    uid: u32,
+    gid: u32,
     kind: EntryKind<'a>,
 }
 
@@ -179,6 +186,8 @@ impl<'a> TarArchive<'a> {
             header_field(&header[TAR_NAME_RANGE])?,
         )?;
         let mode = (parse_octal(&header[TAR_MODE_RANGE])? & 0o7777) as u16;
+        let uid = parse_owner(&header[TAR_UID_RANGE])?;
+        let gid = parse_owner(&header[TAR_GID_RANGE])?;
         let size = usize::try_from(parse_octal(&header[TAR_SIZE_RANGE])?)
             .map_err(|_| Error::InvalidNumber)?;
         let data_end = header_end.checked_add(size).ok_or(Error::Truncated)?;
@@ -205,7 +214,13 @@ impl<'a> TarArchive<'a> {
             kind => return Err(Error::UnsupportedEntry(kind)),
         };
 
-        Ok(Some(Entry { path, mode, kind }))
+        Ok(Some(Entry {
+            path,
+            mode,
+            uid,
+            gid,
+            kind,
+        }))
     }
 }
 
@@ -284,17 +299,39 @@ pub(crate) fn populate(bytes: &[u8]) -> Result<usize> {
 
         let absolute = absolute_path(&entry.path);
 
+        let ownership = SetAttr {
+            uid: Some(entry.uid),
+            gid: Some(entry.gid),
+            ..Default::default()
+        };
         match entry.kind {
             EntryKind::Regular(data) => {
                 let (dir_anchor, name) = cached_parent(&root, &mut dir_cache, &absolute)?;
                 let vnode = vfs::create_file_at(&dir_anchor, name.as_bytes(), entry.mode)?;
                 write_all(&vnode, data)?;
+                vnode.setattr(SetAttr {
+                    mode: Some(entry.mode),
+                    ..ownership
+                })?;
             }
             EntryKind::Directory => {
                 let (dir_anchor, name) = cached_parent(&root, &mut dir_cache, &absolute)?;
-                match vfs::create_dir_at(&dir_anchor, name.as_bytes(), entry.mode) {
+                match vfs::create_dir_at(
+                    &Credentials::ROOT,
+                    &dir_anchor,
+                    name.as_bytes(),
+                    entry.mode,
+                ) {
                     Ok(_) | Err(fs::Error::AlreadyExists) => {
-                        let anchor = vfs::resolve_at(&root, absolute.as_bytes(), true)?;
+                        let anchor =
+                            vfs::resolve_at(&Credentials::ROOT, &root, absolute.as_bytes(), true)?;
+                        if anchor.vnode().kind() != fs::VnodeKind::Directory {
+                            return Err(fs::Error::NotDirectory.into());
+                        }
+                        anchor.vnode().setattr(SetAttr {
+                            mode: Some(entry.mode),
+                            ..ownership
+                        })?;
                         dir_cache.insert(Box::from(absolute.as_str()), anchor);
                     }
                     Err(error) => return Err(error.into()),
@@ -302,7 +339,13 @@ pub(crate) fn populate(bytes: &[u8]) -> Result<usize> {
             }
             EntryKind::Symlink(target) => {
                 let (dir_anchor, name) = cached_parent(&root, &mut dir_cache, &absolute)?;
-                vfs::symlink_at(target.as_bytes(), &dir_anchor, name.as_bytes())?;
+                vfs::symlink_at(
+                    &Credentials::ROOT,
+                    target.as_bytes(),
+                    &dir_anchor,
+                    name.as_bytes(),
+                )?
+                .setattr(ownership)?;
             }
             EntryKind::HardLink(target) => {
                 pending_links.push((absolute_path(&target), absolute));
@@ -338,10 +381,10 @@ fn cached_parent<'a>(
         current.push('/');
         current.push_str(component);
         if !cache.contains_key(current.as_str()) {
-            let anchor = match vfs::resolve_at(root, current.as_bytes(), true) {
+            let anchor = match vfs::resolve_at(&Credentials::ROOT, root, current.as_bytes(), true) {
                 Err(fs::Error::NotFound) => {
-                    vfs::create_dir_at(root, current.as_bytes(), 0o755)?;
-                    vfs::resolve_at(root, current.as_bytes(), true)?
+                    vfs::create_dir_at(&Credentials::ROOT, root, current.as_bytes(), 0o755)?;
+                    vfs::resolve_at(&Credentials::ROOT, root, current.as_bytes(), true)?
                 }
                 result => result?,
             };
@@ -387,6 +430,14 @@ fn parse_octal(field: &[u8]) -> Result<u64> {
         }
     }
     Ok(value)
+}
+
+fn parse_owner(field: &[u8]) -> Result<u32> {
+    let id = u32::try_from(parse_octal(field)?).map_err(|_| Error::InvalidNumber)?;
+    if id == INVALID_ID {
+        return Err(Error::InvalidNumber);
+    }
+    Ok(id)
 }
 
 /// Combines the USTAR prefix and name before validating the resulting path.

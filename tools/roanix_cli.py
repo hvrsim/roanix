@@ -157,7 +157,8 @@ def parse_args(argv):
     if command == "fetch" and args.offline:
         parser.error("fetch requires network access; use --offline with image or run")
     if command in ("build", "check") and args.target == "driver":
-        drivers = MACHINES[args.machine]["drivers"]
+        machine = MACHINES[args.machine]
+        drivers = [*machine["drivers"], *machine["dynamic-drivers"]]
         if args.name not in drivers:
             parser.error(f"{args.name} is not a driver for {args.machine}; choose from {', '.join(drivers)}")
     return args
@@ -179,8 +180,11 @@ def doctor(args):
     programs = {"bash", "cargo", "git", "rustup", "zstd"}
     if args.arch == "x86_64":
         programs.update(("make", "cc"))
+    needs_root_namespace = (args.target == "run" or args.format == "raw") and (os.geteuid() or os.getegid())
     if args.target == "run" or args.format == "raw":
         programs.update(("sgdisk", "mformat", "mcopy", "mke2fs"))
+    if needs_root_namespace:
+        programs.add("unshare")
     if args.target == "image" and args.format == "iso":
         programs.add("xorriso")
     if args.target == "run":
@@ -191,6 +195,8 @@ def doctor(args):
     missing = sorted(program for program in programs if not shutil.which(program))
     if missing:
         raise RuntimeError(f"missing host tools: {', '.join(missing)}")
+    if needs_root_namespace and run("unshare", "--map-root-user", "true", check=False, quiet=True).returncode:
+        raise RuntimeError("creating a root-owned ext4 image requires an unprivileged user namespace")
     missing_source = sorted(program for program in source_tools if not shutil.which(program))
     if missing_source:
         msg(f"Building missing packages from source also needs {', '.join(missing_source)}", detail=True)

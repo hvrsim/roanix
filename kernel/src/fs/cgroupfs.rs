@@ -15,8 +15,8 @@ use core::{
 use super::{
     Error, OpenFlags, Result,
     vnode::{
-        CreateKind, DirEntry, FileSystem, FilesystemId, NodeId, PollEvents, SetAttr, StatFs, Vnode,
-        VnodeAttr, VnodeCache, VnodeKey, VnodeKind, VnodeOps,
+        CreateKind, DirEntry, FileSystem, FilesystemId, NodeId, Permissions, PollEvents, SetAttr,
+        StatFs, Vnode, VnodeAttr, VnodeCache, VnodeKey, VnodeKind, VnodeOps,
     },
 };
 use crate::{
@@ -208,6 +208,8 @@ impl VnodeOps for CgroupNode {
     fn getattr(&self, vnode: &Vnode) -> Result<VnodeAttr> {
         self.group.ensure_exists()?;
         Ok(VnodeAttr {
+            uid: 0,
+            gid: 0,
             key: vnode.key(),
             kind: self.kind.vnode_kind(),
             size: 0,
@@ -229,7 +231,12 @@ impl VnodeOps for CgroupNode {
 
     fn setattr(&self, _vnode: &Vnode, attr: SetAttr) -> Result<()> {
         self.group.ensure_exists()?;
-        if attr.size.is_some() || attr.accessed_ns.is_some() || attr.modified_ns.is_some() {
+        if attr.size.is_some()
+            || attr.uid.is_some()
+            || attr.gid.is_some()
+            || attr.accessed_ns.is_some()
+            || attr.modified_ns.is_some()
+        {
             return Err(Error::Unsupported);
         }
         if let Some(mode) = attr.mode {
@@ -290,7 +297,13 @@ impl VnodeOps for CgroupNode {
             .node(cgroup::parent(self.group.id)?, Kind::Directory)
     }
 
-    fn create(&self, directory: &Vnode, name: &[u8], kind: CreateKind, mode: u16) -> Result<Vnode> {
+    fn create(
+        &self,
+        directory: &Vnode,
+        name: &[u8],
+        kind: CreateKind,
+        permissions: Permissions,
+    ) -> Result<Vnode> {
         if self.kind != Kind::Directory {
             return Err(Error::NotDirectory);
         }
@@ -300,8 +313,10 @@ impl VnodeOps for CgroupNode {
         if kind != CreateKind::Directory || name.starts_with(b"cgroup.") {
             return Err(Error::PermissionDenied);
         }
-        self.filesystem()?
-            .node(cgroup::create(self.group.id, name, mode)?, Kind::Directory)
+        self.filesystem()?.node(
+            cgroup::create(self.group.id, name, permissions.mode)?,
+            Kind::Directory,
+        )
     }
 
     fn unlink(&self, _directory: &Vnode, name: &[u8], directory_only: bool) -> Result<()> {

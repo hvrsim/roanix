@@ -22,8 +22,8 @@ use crate::{
 use super::{
     Error, Result,
     vnode::{
-        CreateKind, DirEntry, FileSystem, FilesystemId, NodeId, SetAttr, StatFs, Vnode, VnodeAttr,
-        VnodeCache, VnodeKey, VnodeKind, VnodeOps,
+        CreateKind, DirEntry, FileSystem, FilesystemId, NodeId, Permissions, SetAttr, StatFs,
+        Vnode, VnodeAttr, VnodeCache, VnodeKey, VnodeKind, VnodeOps,
     },
 };
 
@@ -88,6 +88,8 @@ struct Inode {
     number: u64,
     kind: VnodeKind,
     mode: u16,
+    uid: u32,
+    gid: u32,
     size: u64,
     links: u16,
     accessed_ns: i64,
@@ -226,6 +228,8 @@ impl Ext4 {
             number,
             kind,
             mode: mode & 0o7777,
+            uid: u32::from(le16(&bytes, 2)?) | (u32::from(le16(&bytes, 120)?) << 16),
+            gid: u32::from(le16(&bytes, 24)?) | (u32::from(le16(&bytes, 122)?) << 16),
             size,
             links,
             accessed_ns: seconds_ns(le32(&bytes, 8)?),
@@ -548,6 +552,8 @@ impl VnodeOps for Ext4Node {
 
     fn getattr(&self, vnode: &Vnode) -> Result<VnodeAttr> {
         Ok(VnodeAttr {
+            uid: self.inode.uid,
+            gid: self.inode.gid,
             key: vnode.key(),
             kind: self.inode.kind,
             size: self.inode.size,
@@ -590,7 +596,7 @@ impl VnodeOps for Ext4Node {
         _directory: &Vnode,
         _name: &[u8],
         _kind: CreateKind,
-        _mode: u16,
+        _permissions: Permissions,
     ) -> Result<Vnode> {
         Err(Error::ReadOnly)
     }

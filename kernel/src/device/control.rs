@@ -22,6 +22,9 @@ const UNLOAD: u64 = 2;
 // Dispatches the three module-control operations from the syscall table.
 crate::syscall_handler! {
     syscall_module_control(_frame, operation: u64 = 0, argument: u64 = 1, size: u64 = 2) {
+        if !current_process()?.credentials().is_root() {
+            return Err(Errno::Permission);
+        }
         match operation {
             LIST => list(argument, size),
             LOAD if size == 0 => load(argument),

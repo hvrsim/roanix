@@ -1,6 +1,7 @@
 //! Process ownership and executable startup.
 
 pub(crate) mod cgroup;
+pub(crate) mod credentials;
 mod descriptor_life;
 mod elf;
 pub(crate) mod epoll;
@@ -81,6 +82,8 @@ pub enum Error {
     Interrupted,
     /// The requested process operation is not permitted.
     PermissionDenied,
+    /// Raising scheduling priority requires privilege.
+    PriorityDenied,
 }
 
 impl From<crate::fs::Error> for Error {
@@ -110,6 +113,9 @@ impl fmt::Display for Error {
             Self::NoChild => formatter.write_str("no matching child process"),
             Self::Interrupted => formatter.write_str("process operation interrupted"),
             Self::PermissionDenied => formatter.write_str("process operation is not permitted"),
+            Self::PriorityDenied => {
+                formatter.write_str("insufficient privilege to raise scheduling priority")
+            }
         }
     }
 }
@@ -279,6 +285,7 @@ pub(crate) struct Process {
     controlling_tty: Mutex<Option<FileRef>>,
     signals: signal::SignalManager,
     umask: AtomicU16,
+    credentials: Mutex<credentials::Credentials>,
     nice: AtomicI8,
     active_threads: AtomicUsize,
     main_thread: AtomicUsize,
@@ -297,7 +304,11 @@ impl ProcessRegistry {
 }
 
 impl Process {
-    fn new_root(address_space: Arc<VmSpace>, executable: ProcessExecutable) -> Arc<Self> {
+    fn new_root(
+        address_space: Arc<VmSpace>,
+        executable: ProcessExecutable,
+        credentials: credentials::Credentials,
+    ) -> Arc<Self> {
         let pid = INIT_PID;
         let cwd = WorkingDirectory {
             path: b"/".to_vec(),
@@ -324,6 +335,7 @@ impl Process {
             controlling_tty: Mutex::new(None),
             signals: signal::SignalManager::new(),
             umask: AtomicU16::new(DEFAULT_UMASK),
+            credentials: Mutex::new(credentials),
             nice: AtomicI8::new(0),
             active_threads: AtomicUsize::new(0),
             main_thread: AtomicUsize::new(0),
@@ -356,6 +368,7 @@ impl Process {
             controlling_tty: Mutex::new(parent.controlling_tty.lock().clone()),
             signals: signal::SignalManager::fork_from(&parent.signals),
             umask: AtomicU16::new(parent.umask()),
+            credentials: Mutex::new(parent.credentials()),
             nice: AtomicI8::new(parent.nice()),
             active_threads: AtomicUsize::new(0),
             main_thread: AtomicUsize::new(0),
@@ -488,13 +501,26 @@ impl Process {
         resolved
     }
 
+    pub(crate) fn credentials(&self) -> credentials::Credentials {
+        self.credentials.lock().clone()
+    }
+
+    pub(crate) fn with_credentials<T>(
+        &self,
+        use_credentials: impl FnOnce(&credentials::Credentials) -> T,
+    ) -> T {
+        use_credentials(&self.credentials.lock())
+    }
+
     /// Changes the process working directory.
     pub(crate) fn set_cwd(&self, path: &[u8]) -> Result<()> {
         let current = self.cwd.lock().clone();
-        let anchor = crate::fs::resolve_at(&current.anchor, path, true)?;
+        let credentials = self.credentials();
+        let anchor = crate::fs::resolve_at(&credentials, &current.anchor, path, true)?;
         if anchor.vnode().kind() != VnodeKind::Directory {
             return Err(crate::fs::Error::NotDirectory.into());
         }
+        crate::fs::vfs::check_access(&credentials, anchor.vnode(), crate::fs::vfs::SEARCH)?;
         let resolved_path = self.resolve_path(path);
         *self.cwd.lock() = WorkingDirectory {
             path: resolved_path,
@@ -553,6 +579,7 @@ impl Process {
     pub(crate) fn update_descriptor_limit(
         &self,
         new: Option<DescriptorLimit>,
+        privileged: bool,
         publish: impl FnOnce(DescriptorLimit) -> crate::syscall::Result<()>,
     ) -> crate::syscall::Result<()> {
         use crate::syscall::Errno;
@@ -565,6 +592,9 @@ impl Process {
             }
         }
         let mut files = self.files.lock();
+        if !privileged && new.is_some_and(|limit| limit.hard > files.limit.hard) {
+            return Err(Errno::Permission);
+        }
         publish(files.limit)?;
         if let Some(limit) = new {
             files.limit = limit;
@@ -734,10 +764,25 @@ impl Process {
         slot.take().is_some()
     }
 
-    fn close_exec_descriptors(&self) {
-        for slot in self.files.lock().slots.iter_mut() {
+    fn finish_exec_descriptors(&self, standard_file: Option<FileRef>) {
+        let mut files = self.files.lock();
+        for slot in &mut files.slots {
             if slot.as_ref().is_some_and(|entry| entry.close_on_exec) {
                 *slot = None;
+            }
+        }
+        if let Some(file) = standard_file {
+            for fd in 0..3 {
+                if files.slots.get(fd).is_none_or(Option::is_none) {
+                    files.insert(
+                        fd,
+                        DescriptorEntry {
+                            handle: OpenHandle::new(),
+                            descriptor: Descriptor::File(file.clone()),
+                            close_on_exec: false,
+                        },
+                    );
+                }
             }
         }
     }
@@ -957,6 +1002,8 @@ pub fn spawn_init(rescue: bool) -> Result<usize> {
         init_args.as_slice()
     };
     let image = elf::load(
+        &fs::root_anchor()?,
+        &credentials::Credentials::ROOT,
         path,
         args,
         &[b"PATH=/usr/bin:/bin".as_slice(), b"HOME=/", b"TERM=vt220"],
@@ -969,7 +1016,7 @@ pub fn spawn_init(rescue: bool) -> Result<usize> {
     } else {
         serial.or_else(|_| fs::open(b"/dev/null", flags, 0))?
     };
-    let process = Process::new_root(image.address_space, image.executable);
+    let process = Process::new_root(image.address_space, image.executable, image.credentials);
     for _ in 0..3 {
         process.install_file(console.clone(), false)?;
     }
@@ -1074,14 +1121,51 @@ pub(crate) fn exec_current(
     if process.thread_count() != 1 {
         return Err(Error::InvalidArgument);
     }
-    let path = process.resolve_path(path);
-    let image = elf::load(&path, arguments, environment)?;
+    let credentials = process.credentials();
+    let image = elf::load(
+        &process.cwd_anchor(),
+        &credentials,
+        path,
+        arguments,
+        environment,
+    )?;
+    // A privileged image must never reuse a closed standard descriptor for
+    // a sensitive file opened later. Prepare replacements before committing.
+    let missing_standard_file = !image.credentials.inspectable && {
+        let files = process.files.lock();
+        (0..3).any(|fd| {
+            files
+                .slots
+                .get(fd)
+                .and_then(Option::as_ref)
+                .is_none_or(|entry| entry.close_on_exec)
+        })
+    };
+    let standard_file = if missing_standard_file {
+        use crate::fs::{self, OpenFlags};
+        Some(fs::open(
+            b"/dev/null",
+            OpenFlags::READ | OpenFlags::WRITE,
+            0,
+        )?)
+    } else {
+        None
+    };
     let previous = process.replace_address_space(image.address_space.clone());
     mem::install_current_space(image.address_space);
     drop(previous);
     let previous = process.executable.lock().replace(image.executable);
     drop(previous);
-    process.close_exec_descriptors();
+    process.finish_exec_descriptors(standard_file);
+    {
+        let mut credentials = process.credentials.lock();
+        if credentials.users.effective != image.credentials.users.effective
+            || credentials.groups.effective != image.credentials.groups.effective
+        {
+            process.set_parent_death_signal(0);
+        }
+        *credentials = image.credentials;
+    }
     process.signals.reset_for_exec();
     process
         .main_thread
@@ -1257,7 +1341,7 @@ pub(crate) enum PriorityWhich {
 /// Collects the live processes selected by `which` and `who`.
 ///
 /// A `who` of zero selects the caller's own process, group, or user, matching
-/// POSIX. The kernel is single-user, so the only valid user id is zero.
+/// POSIX.
 fn priority_targets(which: PriorityWhich, who: u64) -> Result<Vec<Arc<Process>>> {
     let current = current().ok_or(Error::InvalidArgument)?;
 
@@ -1285,14 +1369,17 @@ fn priority_targets(which: PriorityWhich, who: u64) -> Result<Vec<Arc<Process>>>
                 .collect()
         }
         PriorityWhich::User => {
-            if who != 0 {
-                return Err(Error::NoSuchProcess);
-            }
+            let uid = if who == 0 {
+                current.credentials().users.real
+            } else {
+                u32::try_from(who).map_err(|_| Error::NoSuchProcess)?
+            };
             process_registry()
                 .lock()
                 .processes
                 .values()
                 .filter_map(Weak::upgrade)
+                .filter(|process| process.credentials().users.real == uid)
                 .collect()
         }
     };
@@ -1310,7 +1397,22 @@ fn priority_targets(which: PriorityWhich, who: u64) -> Result<Vec<Arc<Process>>>
 /// Applies `nice` to every process selected by `which` and `who`.
 pub(crate) fn set_priority(which: PriorityWhich, who: u64, nice: i8) -> Result<()> {
     let nice = nice.clamp(sched::NICE_MIN, sched::NICE_MAX);
-    for process in priority_targets(which, who)? {
+    let caller = current().ok_or(Error::NoSuchProcess)?.credentials();
+    let targets = priority_targets(which, who)?;
+    if !caller.is_root() {
+        for process in &targets {
+            let target = process.credentials();
+            if caller.users.effective != target.users.real
+                && caller.users.effective != target.users.effective
+            {
+                return Err(Error::PermissionDenied);
+            }
+            if nice < process.nice() {
+                return Err(Error::PriorityDenied);
+            }
+        }
+    }
+    for process in targets {
         process.set_nice(nice);
         sched::set_process_nice(process.pid(), nice);
     }

@@ -101,6 +101,11 @@ impl Drop for Attachment {
 }
 
 impl Bus {
+    /// Returns the registered name of the bus.
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
     /// Admits an attachment under the same lock used by unregister.
     pub(super) fn attach(self: &Arc<Self>, owner: Option<&Arc<Module>>) -> Result<Attachment> {
         let _provider = pin(self)?;

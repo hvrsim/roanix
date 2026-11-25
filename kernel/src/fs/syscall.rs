@@ -10,7 +10,10 @@ use crate::{
         VnodeKind,
     },
     mem::{IoSink, IoSource, IoVector, VirtAddr},
-    proc::{self, Descriptor, PipeEnd, PipeError, Process},
+    proc::{
+        self, Descriptor, PipeEnd, PipeError, Process,
+        credentials::{Credentials, INVALID_ID},
+    },
     sys::{
         clock,
         event::{Event, EventListener},
@@ -79,6 +82,8 @@ struct UserStat {
     modified_ns: i64,
     changed_ns: i64,
     rdev: u64,
+    uid: u32,
+    gid: u32,
 }
 
 impl UserStat {
@@ -95,6 +100,8 @@ impl UserStat {
             modified_ns: 0,
             changed_ns: 0,
             rdev: 0,
+            uid: 0,
+            gid: 0,
         }
     }
 }
@@ -347,6 +354,9 @@ crate::syscall_handler! {
 crate::syscall_handler! {
     syscall_file_umount(_frame, path: u64 = 0) {
         let process = current_process()?;
+        if !process.credentials().is_root() {
+            return Err(Errno::Permission);
+        }
         let path = read_user_path(&process, path)?;
         fs::unmount(&path, true).map_err(map_fs_error)?;
         Ok(0)
@@ -356,6 +366,9 @@ crate::syscall_handler! {
 crate::syscall_handler! {
     syscall_file_umount_nofollow(_frame, path: u64 = 0) {
         let process = current_process()?;
+        if !process.credentials().is_root() {
+            return Err(Errno::Permission);
+        }
         let path = read_user_path(&process, path)?;
         fs::unmount(&path, false).map_err(map_fs_error)?;
         Ok(0)
@@ -376,7 +389,7 @@ crate::syscall_handler! {
             else {
                 return Err(Errno::BadFileDescriptor);
             };
-            fs::resolve_at(&base, &path, true).map_err(map_fs_error)?
+            fs::resolve_at(&process.credentials(), &base, &path, true).map_err(map_fs_error)?
         };
         let filesystem = anchor.filesystem();
         let stats = filesystem.statfs();
@@ -412,6 +425,9 @@ crate::syscall_handler! {
         flags: u64 = 3,
     ) {
         let process = current_process()?;
+        if !process.credentials().is_root() {
+            return Err(Errno::Permission);
+        }
         let source = read_user_path(&process, source)?;
         let target = read_user_path(&process, target)?;
         let filesystem = read_user_path(&process, filesystem)?;
@@ -522,21 +538,21 @@ crate::syscall_handler! {
         let descriptor = process.descriptor(fd).ok_or(Errno::BadFileDescriptor)?;
         match descriptor {
             Descriptor::File(file) => {
-                write_user_stat(&process, output, file.getattr().map_err(map_fs_error)?, false)
+                write_user_stat(&process, output, file.getattr().map_err(map_fs_error)?, 64)
             }
             Descriptor::Unix(socket) => {
                 let mut stat = UserStat::anonymous(0o777, 7);
                 stat.inode = socket.id as u64;
-                write_user_stat_record(&process, output, stat, false)
+                write_user_stat_record(&process, output, stat, 64)
             }
             Descriptor::Pipe(_) => {
-                write_user_stat_record(&process, output, UserStat::anonymous(0o666, 6), false)
+                write_user_stat_record(&process, output, UserStat::anonymous(0o666, 6), 64)
             }
             Descriptor::SignalFd(_) => {
-                write_user_stat_record(&process, output, UserStat::anonymous(0o600, 1), false)
+                write_user_stat_record(&process, output, UserStat::anonymous(0o600, 1), 64)
             }
             Descriptor::Epoll(_) | Descriptor::Inotify(_) | Descriptor::TimerFd(_) | Descriptor::EventFd(_) => {
-                write_user_stat_record(&process, output, UserStat::anonymous(0o600, 1), false)
+                write_user_stat_record(&process, output, UserStat::anonymous(0o600, 1), 64)
             }
         }
     }
@@ -739,7 +755,10 @@ crate::syscall_handler! {
         let Descriptor::File(file) = descriptor else {
             return Err(Errno::BadFileDescriptor);
         };
-        file.set_mode(mode as u16).map_err(map_fs_error)?;
+        if file.is_path() {
+            return Err(Errno::BadFileDescriptor);
+        }
+        change_mode(file.vnode(), &process.credentials(), mode as u16)?;
         Ok(0)
     }
 }
@@ -950,7 +969,8 @@ fn file_open_at(process: &Process, dirfd: i32, path: u64, flags: u64, mode: u64)
     };
     let open_flags = parse_open_flags(flags)?;
     let mode = process.apply_umask(mode as u16);
-    let file = fs::open_at(&base, &path, open_flags, mode).map_err(map_fs_error)?;
+    let file = fs::open_at(&process.credentials(), &base, &path, open_flags, mode)
+        .map_err(map_fs_error)?;
     let fd = process
         .install_file(file.clone(), flags & O_CLOEXEC != 0)
         .map_err(map_process_error)?;
@@ -980,25 +1000,53 @@ fn file_access_at(process: &Process, dirfd: i32, path: u64, mode: u64, flags: u6
     } else {
         EmptyPath::Reject
     };
-    let mode_bits = match resolve_at_path(process, dirfd, path, empty)? {
+    let mut credentials = process.credentials();
+    if flags & AT_EACCESS == 0 {
+        credentials.use_real_ids();
+    }
+    let (permissions, kind) = match resolve_at_path(process, dirfd, path, empty)? {
         AtPath::Vfs { base, path } => {
-            lookup_at(&base, &path, flags & AT_SYMLINK_NOFOLLOW == 0)?
-                .getattr()
-                .map_err(map_fs_error)?
-                .mode
+            let anchor = if path.is_empty() {
+                base
+            } else {
+                fs::resolve_at(&credentials, &base, &path, flags & AT_SYMLINK_NOFOLLOW == 0)
+                    .map_err(map_fs_error)?
+            };
+            fs::vfs::check_access(&credentials, anchor.vnode(), mode as u16)
+                .map_err(map_fs_error)?;
+            if mode & u64::from(fs::vfs::WRITE) != 0
+                && anchor.filesystem().read_only()
+                && matches!(
+                    anchor.vnode().kind(),
+                    VnodeKind::Directory | VnodeKind::Regular | VnodeKind::Symlink
+                )
+            {
+                return Err(Errno::ReadOnly);
+            }
+            return Ok(0);
         }
-        AtPath::Pipe => 0o666,
-        AtPath::Anonymous => 0o600,
-        AtPath::Socket(_) => 0o777,
+        AtPath::Pipe => (0o666, VnodeKind::Fifo),
+        AtPath::Anonymous => (0o600, VnodeKind::Regular),
+        AtPath::Socket(_) => (0o777, VnodeKind::Socket),
     };
-    check_access(mode_bits, mode)?;
+    if !fs::vfs::mode_allows(&credentials, 0, 0, permissions, kind, mode as u16) {
+        return Err(Errno::Access);
+    }
     Ok(0)
 }
 
 fn file_stat_at(process: &Process, dirfd: i32, path: u64, flags: u64, output: u64) -> Result<u64> {
     const EXTENDED: u64 = 1 << 31;
-    let extended = flags & EXTENDED != 0;
-    if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | EXTENDED) != 0 {
+    const OWNERSHIP: u64 = 1 << 30;
+    let length = if flags & OWNERSHIP != 0 {
+        80
+    } else if flags & EXTENDED != 0 {
+        72
+    } else {
+        64
+    };
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | EXTENDED | OWNERSHIP) != 0
+    {
         return Err(Errno::Invalid);
     }
     let empty = if flags & AT_EMPTY_PATH != 0 {
@@ -1008,24 +1056,29 @@ fn file_stat_at(process: &Process, dirfd: i32, path: u64, flags: u64, output: u6
     };
     match resolve_at_path(process, dirfd, path, empty)? {
         AtPath::Vfs { base, path } => {
-            let vnode = lookup_at(&base, &path, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+            let vnode = lookup_at(
+                &process.credentials(),
+                &base,
+                &path,
+                flags & AT_SYMLINK_NOFOLLOW == 0,
+            )?;
             write_user_stat(
                 process,
                 output,
                 vnode.getattr().map_err(map_fs_error)?,
-                extended,
+                length,
             )
         }
         AtPath::Pipe => {
-            write_user_stat_record(process, output, UserStat::anonymous(0o666, 6), extended)
+            write_user_stat_record(process, output, UserStat::anonymous(0o666, 6), length)
         }
         AtPath::Anonymous => {
-            write_user_stat_record(process, output, UserStat::anonymous(0o600, 1), extended)
+            write_user_stat_record(process, output, UserStat::anonymous(0o600, 1), length)
         }
         AtPath::Socket(id) => {
             let mut stat = UserStat::anonymous(0o777, 7);
             stat.inode = id as u64;
-            write_user_stat_record(process, output, stat, extended)
+            write_user_stat_record(process, output, stat, length)
         }
     }
 }
@@ -1045,7 +1098,7 @@ fn file_readlink_at(
     else {
         unreachable!("pipe paths are rejected by the resolver");
     };
-    let target = lookup_at(&base, &path, false)?
+    let target = lookup_at(&process.credentials(), &base, &path, false)?
         .readlink()
         .map_err(map_fs_error)?;
     let length = target.len().min(size);
@@ -1064,7 +1117,13 @@ fn file_unlink_at(process: &Process, dirfd: i32, path: u64, flags: u64) -> Resul
     else {
         unreachable!("non-empty paths cannot resolve to pipes");
     };
-    fs::unlink_at(&base, &path, flags & AT_REMOVEDIR != 0).map_err(map_fs_error)?;
+    fs::unlink_at(
+        &process.credentials(),
+        &base,
+        &path,
+        flags & AT_REMOVEDIR != 0,
+    )
+    .map_err(map_fs_error)?;
     Ok(0)
 }
 
@@ -1073,7 +1132,13 @@ fn file_mkdir_at(process: &Process, dirfd: i32, path: u64, mode: u64) -> Result<
     else {
         unreachable!("non-empty paths cannot resolve to pipes");
     };
-    fs::create_dir_at(&base, &path, process.apply_umask(mode as u16)).map_err(map_fs_error)?;
+    fs::create_dir_at(
+        &process.credentials(),
+        &base,
+        &path,
+        process.apply_umask(mode as u16),
+    )
+    .map_err(map_fs_error)?;
     Ok(0)
 }
 
@@ -1089,17 +1154,87 @@ fn file_chmod_at(process: &Process, dirfd: i32, path: u64, mode: u64, flags: u64
     let AtPath::Vfs { base, path } = resolve_at_path(process, dirfd, path, empty)? else {
         unreachable!("pipe paths are rejected by the resolver");
     };
-    let vnode = lookup_at(&base, &path, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+    let credentials = process.credentials();
+    let vnode = lookup_at(&credentials, &base, &path, flags & AT_SYMLINK_NOFOLLOW == 0)?;
     if flags & AT_SYMLINK_NOFOLLOW != 0 && vnode.kind() == VnodeKind::Symlink {
         return Err(Errno::NotSupported);
     }
+    change_mode(&vnode, &credentials, mode as u16)?;
+    Ok(0)
+}
+
+fn change_mode(vnode: &Vnode, credentials: &Credentials, mut mode: u16) -> Result<()> {
+    let _mutation = fs::namespace::topology();
+    let attrs = vnode.getattr().map_err(map_fs_error)?;
+    if !credentials.is_root() {
+        if credentials.users.effective != attrs.uid {
+            return Err(Errno::Permission);
+        }
+        if !credentials.in_group(attrs.gid) {
+            mode &= !0o2000;
+        }
+    }
     vnode
         .setattr(fs::SetAttr {
-            mode: Some(mode as u16),
+            mode: Some(mode & 0o7777),
             ..Default::default()
         })
-        .map_err(map_fs_error)?;
-    Ok(0)
+        .map_err(map_fs_error)
+}
+
+fn change_owner(vnode: &Vnode, credentials: &Credentials, uid: u32, gid: u32) -> Result<()> {
+    let _mutation = fs::namespace::topology();
+    let attrs = vnode.getattr().map_err(map_fs_error)?;
+    let uid = (uid != INVALID_ID).then_some(uid);
+    let gid = (gid != INVALID_ID).then_some(gid);
+    if !credentials.is_root()
+        && (credentials.users.effective != attrs.uid
+            || uid.is_some_and(|id| id != attrs.uid)
+            || gid.is_some_and(|id| id != attrs.gid && !credentials.in_group(id)))
+    {
+        return Err(Errno::Permission);
+    }
+    let mode = (attrs.kind == VnodeKind::Regular && (uid.is_some() || gid.is_some()))
+        .then_some(attrs.mode & !0o6000);
+    vnode
+        .setattr(fs::SetAttr {
+            uid,
+            gid,
+            mode,
+            ..Default::default()
+        })
+        .map_err(map_fs_error)
+}
+
+crate::syscall_handler! {
+    syscall_file_fchown(_frame, fd: i32 = 0, uid: u32 = 1, gid: u32 = 2) {
+        let process = current_process()?;
+        let Some(Descriptor::File(file)) = process.descriptor(fd) else {
+            return Err(Errno::BadFileDescriptor);
+        };
+        if file.is_path() {
+            return Err(Errno::BadFileDescriptor);
+        }
+        change_owner(file.vnode(), &process.credentials(), uid, gid)?;
+        Ok(0)
+    }
+}
+
+crate::syscall_handler! {
+    syscall_file_fchownat(_frame, dirfd: i32 = 0, path: u64 = 1, uid: u32 = 2, gid: u32 = 3, flags: u64 = 4) {
+        if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+            return Err(Errno::Invalid);
+        }
+        let process = current_process()?;
+        let credentials = process.credentials();
+        let empty = if flags & AT_EMPTY_PATH != 0 { EmptyPath::AllowVfs } else { EmptyPath::Reject };
+        let AtPath::Vfs { base, path } = resolve_at_path(&process, dirfd, path, empty)? else {
+            unreachable!("ownership changes require a vnode");
+        };
+        let vnode = lookup_at(&credentials, &base, &path, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+        change_owner(&vnode, &credentials, uid, gid)?;
+        Ok(0)
+    }
 }
 
 /// Resolves a pathname or file descriptor and applies the requested timestamps.
@@ -1117,8 +1252,8 @@ fn file_utimens_at(
     }
 
     let now = FileTimes::now();
-    let (accessed_ns, modified_ns) = if times == 0 {
-        (Some(now), Some(now))
+    let (accessed_ns, modified_ns, both_now) = if times == 0 {
+        (Some(now), Some(now), true)
     } else {
         let mut bytes = [0; 32];
         process
@@ -1131,12 +1266,16 @@ fn file_utimens_at(
         (
             decode_timestamp(accessed, now)?,
             decode_timestamp(modified, now)?,
+            [accessed, modified]
+                .into_iter()
+                .all(|ts| i64::from_ne_bytes(ts[8..].try_into().unwrap()) == UTIME_NOW),
         )
     };
     if accessed_ns.is_none() && modified_ns.is_none() {
         return Ok(0);
     }
 
+    let credentials = process.credentials();
     let vnode = if path == 0 {
         let Some(Descriptor::File(file)) = process.descriptor(dirfd) else {
             return Err(Errno::BadFileDescriptor);
@@ -1151,8 +1290,16 @@ fn file_utimens_at(
         let AtPath::Vfs { base, path } = resolve_at_path(process, dirfd, path, empty)? else {
             unreachable!("timestamp updates require a vnode");
         };
-        lookup_at(&base, &path, flags & AT_SYMLINK_NOFOLLOW == 0)?
+        lookup_at(&credentials, &base, &path, flags & AT_SYMLINK_NOFOLLOW == 0)?
     };
+    let _mutation = fs::namespace::topology();
+    let attrs = vnode.getattr().map_err(map_fs_error)?;
+    if !credentials.is_root() && credentials.users.effective != attrs.uid {
+        if !both_now {
+            return Err(Errno::Permission);
+        }
+        fs::vfs::check_mode(&credentials, attrs, fs::vfs::WRITE).map_err(map_fs_error)?;
+    }
     vnode
         .setattr(fs::SetAttr {
             accessed_ns,
@@ -1200,7 +1347,14 @@ fn file_rename_at(
     else {
         unreachable!("non-empty paths cannot resolve to pipes");
     };
-    fs::rename_at(&source_base, &source, &target_base, &target).map_err(map_fs_error)?;
+    fs::rename_at(
+        &process.credentials(),
+        &source_base,
+        &source,
+        &target_base,
+        &target,
+    )
+    .map_err(map_fs_error)?;
     Ok(0)
 }
 
@@ -1235,6 +1389,7 @@ fn file_link_at(
         unreachable!("non-empty paths cannot resolve to pipes");
     };
     fs::link_at(
+        &process.credentials(),
         &source_base,
         &source,
         flags & AT_SYMLINK_FOLLOW != 0,
@@ -1251,7 +1406,7 @@ fn file_symlink_at(process: &Process, target: u64, dirfd: i32, path: u64) -> Res
     else {
         unreachable!("non-empty paths cannot resolve to pipes");
     };
-    fs::symlink_at(&target, &base, &path).map_err(map_fs_error)?;
+    fs::symlink_at(&process.credentials(), &target, &base, &path).map_err(map_fs_error)?;
     Ok(0)
 }
 
@@ -1328,13 +1483,18 @@ fn resolve_at_path(
     }
 }
 
-fn lookup_at(base: &PathAnchor, path: &[u8], follow_final: bool) -> Result<Vnode> {
+fn lookup_at(
+    credentials: &Credentials,
+    base: &PathAnchor,
+    path: &[u8],
+    follow_final: bool,
+) -> Result<Vnode> {
     // An accepted AT_EMPTY_PATH names the description itself, including an
     // O_PATH handle to a regular file or an unfollowed symbolic link.
     if path.is_empty() {
         return Ok(base.vnode().clone());
     }
-    fs::resolve_at(base, path, follow_final)
+    fs::resolve_at(credentials, base, path, follow_final)
         .map(|anchor| anchor.vnode().clone())
         .map_err(map_fs_error)
 }
@@ -1378,19 +1538,6 @@ fn parse_open_flags(flags: u64) -> Result<OpenFlags> {
     Ok(open_flags)
 }
 
-fn check_access(mode_bits: u16, requested: u64) -> Result<()> {
-    if requested & 0o4 != 0 && mode_bits & 0o444 == 0 {
-        return Err(Errno::Access);
-    }
-    if requested & 0o2 != 0 && mode_bits & 0o222 == 0 {
-        return Err(Errno::Access);
-    }
-    if requested & 0o1 != 0 && mode_bits & 0o111 == 0 {
-        return Err(Errno::Access);
-    }
-    Ok(())
-}
-
 fn ioctl_context(process: &Process) -> Result<IoctlContext> {
     Ok(IoctlContext {
         process_id: process.pid(),
@@ -1404,7 +1551,7 @@ fn write_user_stat(
     process: &Process,
     output: u64,
     attributes: VnodeAttr,
-    extended: bool,
+    length: usize,
 ) -> Result<u64> {
     write_user_stat_record(
         process,
@@ -1420,8 +1567,10 @@ fn write_user_stat(
             modified_ns: attributes.modified_ns,
             changed_ns: attributes.changed_ns,
             rdev: fs::devfs::device_number(attributes.key).unwrap_or(0),
+            uid: attributes.uid,
+            gid: attributes.gid,
         },
-        extended,
+        length,
     )
 }
 
@@ -1431,9 +1580,11 @@ fn write_user_stat_record(
     process: &Process,
     output: u64,
     stat: UserStat,
-    extended: bool,
+    length: usize,
 ) -> Result<u64> {
-    let mut bytes = [0u8; 72];
+    let mut bytes = [0u8; 80];
+    bytes[72..76].copy_from_slice(&stat.uid.to_ne_bytes());
+    bytes[76..80].copy_from_slice(&stat.gid.to_ne_bytes());
     bytes[64..72].copy_from_slice(&stat.rdev.to_ne_bytes());
     bytes[0..8].copy_from_slice(&stat.device.to_ne_bytes());
     bytes[8..16].copy_from_slice(&stat.inode.to_ne_bytes());
@@ -1446,10 +1597,7 @@ fn write_user_stat_record(
     bytes[56..64].copy_from_slice(&stat.changed_ns.to_ne_bytes());
     process
         .address_space()
-        .write_user(
-            VirtAddr::new(output),
-            &bytes[..if extended { 72 } else { 64 }],
-        )
+        .write_user(VirtAddr::new(output), &bytes[..length])
         .map_err(map_memory_error)?;
     Ok(0)
 }
@@ -1630,7 +1778,7 @@ crate::syscall_handler! {
         if mode & !0o177777 != 0 || mode & 0o170000 != 0o010000 || device != 0 { return Err(Errno::NotSupported); }
         let process = current_process()?;
         let AtPath::Vfs { base, path } = resolve_at_path(&process, dirfd, path, EmptyPath::Reject)? else { return Err(Errno::NotDirectory); };
-        fs::vfs::create_fifo_at(&base, &path, mode as u16 & 0o7777 & !process.umask()).map_err(map_fs_error)?;
+        fs::vfs::create_fifo_at(&process.credentials(), &base, &path, mode as u16 & 0o7777 & !process.umask()).map_err(map_fs_error)?;
         Ok(0)
     }
 }

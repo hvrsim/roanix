@@ -61,7 +61,8 @@ class Build:
         self.arch = args.arch
         machine = MACHINES[args.machine]
         self.target = machine["rust-target"]
-        self.drivers = machine["drivers"]
+        self.dynamic_drivers = machine["dynamic-drivers"]
+        self.drivers = [*machine["drivers"], *self.dynamic_drivers]
         self.profile = args.mode
         self.packages = tuple(SYSTEM_PROFILES[args.profile])
 
@@ -174,8 +175,14 @@ class Build:
     def install(self, root, packages, *, bootstrap=False):
         """Install packages and modules into a fresh root or bootstrap tree."""
         self.jinx.install(root, packages)
+        driver_dir = root / "usr/lib/roanix/drivers"
         for module in self.modules:
-            copy(module, root / "usr/lib/roanix/drivers" / module.name)
+            dynamic = module.stem in self.dynamic_drivers
+            if bootstrap and dynamic:
+                continue
+            # The kernel only scans the top-level directory during boot.
+            directory = driver_dir / "dynamic" if dynamic else driver_dir
+            copy(module, directory / module.name)
 
         if bootstrap:
             for name in ("dev/.roanix-keep", "tmp/.roanix-keep", "etc/roanix-root", "sbin/init"):
@@ -233,12 +240,14 @@ class Build:
         return max(128, (int(payload * 1.1) + 65 * MIB - 1) // MIB) * MIB
 
     def format_root(self, output, offset, size):
-        # Match the feature subset supported by the kernel's read-only ext4 driver.
+        # Match the kernel's ext4 feature subset and keep the build user's
+        # IDs out of the guest's system files, as with the initramfs.
+        namespace = ("unshare", "--map-root-user") if os.geteuid() or os.getegid() else ()
         run(
-            "mke2fs", "-q", "-t", "ext4", "-F",
+            *namespace, "mke2fs", "-q", "-t", "ext4", "-F",
             "-b", "4096", "-I", "256", "-i", "8192", "-m", "0",
             "-L", "ROANIX_ROOT", "-O", "none,filetype,extent,sparse_super,large_file",
-            "-E", f"offset={offset}", "-d", self.sysroot, output, size // 4096,
+            "-E", f"offset={offset},root_owner=0:0", "-d", self.sysroot, output, size // 4096,
         )
 
     def make_root_disk(self, output):
@@ -356,8 +365,11 @@ class Build:
                 action=lambda output: self.write_initramfs(self.sysroot, output),
             )
         else:
+            boot_modules = [module for module in self.modules if module.stem not in self.dynamic_drivers]
             assemble(
-                self.initramfs, inputs=[*bootstrap, *self.modules], values=BOOTSTRAP_PACKAGES,
+                self.initramfs,
+                inputs=[*bootstrap, *boot_modules],
+                values=BOOTSTRAP_PACKAGES,
                 action=self.pack_initramfs,
             )
         if kind == "hdd":

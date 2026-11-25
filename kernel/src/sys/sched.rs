@@ -2624,6 +2624,11 @@ pub(crate) fn thread_belongs_to(tid: usize, pid: usize) -> bool {
     with_thread(tid, |thread| thread_ref(&thread).belongs_to_process(pid)).unwrap_or(false)
 }
 
+/// Returns the process that owns a live userspace thread.
+pub(crate) fn thread_process(tid: usize) -> Option<Arc<crate::proc::Process>> {
+    with_thread(tid, |thread| thread_ref(&thread).process()).flatten()
+}
+
 /// Sets the debug name of a live thread belonging to `pid`.
 ///
 /// Returns whether the thread was found.

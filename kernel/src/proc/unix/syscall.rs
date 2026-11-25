@@ -1,7 +1,7 @@
 //! Fixed-width native socket ABI; libc translates sockaddr and ancillary data.
 
 use super::rights::MAX_RIGHTS;
-use super::{Address, DONTWAIT, Kind, MAX_MESSAGE, PEEK, TRUNC, UnixSocket};
+use super::{Address, DONTWAIT, Kind, MAX_MESSAGE, PEEK, SocketCredentials, TRUNC, UnixSocket};
 use crate::{
     mem::VirtAddr,
     proc::{Descriptor, Process},
@@ -119,7 +119,7 @@ crate::syscall_handler! {
         if flags & !3 != 0 { return Err(Errno::Invalid); }
         let process = current_process()?;
         if matches!(kind, Kind::UeventRaw | Kind::UeventDatagram) { return Err(Errno::NotSupported); }
-        let (a,b) = UnixSocket::pair(kind, flags & 1 != 0, process.pid());
+        let (a,b) = UnixSocket::pair(kind, flags & 1 != 0, &process);
         let first = process.install_descriptor_value(Descriptor::Unix(a), flags & 2 != 0).map_err(map_process_error)?;
         let second = match process.install_descriptor_value(Descriptor::Unix(b), flags & 2 != 0) {
             Ok(fd) => fd, Err(e) => { process.close_descriptor(first); return Err(map_process_error(e)); }
@@ -178,12 +178,20 @@ crate::syscall_handler! {
         // address, iovec pointer/count, credentials pointer, output flags.
         let header = read_message(&process, message, flags)?;
         let destination = if word(&header, 0) != 0 { address(&process, word(&header, 0))? } else { None };
-        if word(&header, 24) != 0 {
-            let credentials = read::<16>(&process, word(&header, 24))?;
-            if word(&credentials, 0) != process.pid() as u64 || word(&credentials, 8) != 0 {
+        let credentials = if word(&header, 24) != 0 {
+            let bytes = read::<16>(&process, word(&header, 24))?;
+            let uid = u32::from_ne_bytes(bytes[8..12].try_into().unwrap());
+            let gid = u32::from_ne_bytes(bytes[12..16].try_into().unwrap());
+            let ids = process.credentials();
+            if word(&bytes, 0) != process.pid() as u64
+                || !ids.users.contains(uid) || !ids.groups.contains(gid)
+            {
                 return Err(Errno::Permission);
             }
-        }
+            SocketCredentials { pid: process.pid(), uid, gid }
+        } else {
+            SocketCredentials::from_process(&process, false)
+        };
         let rights_count = word(&header, 48);
         if rights_count > MAX_RIGHTS as u64 { return Err(Errno::MessageSize); }
         let mut numbers = alloc::vec![0; rights_count as usize * 4];
@@ -201,7 +209,7 @@ crate::syscall_handler! {
             process.address_space().read_user(VirtAddr::new(base), &mut data[offset..offset+length]).map_err(map_memory_error)?;
             offset += length;
         }
-        match target.send(data, destination.as_ref(), flags & DONTWAIT != 0, rights) {
+        match target.send(data, destination.as_ref(), flags & DONTWAIT != 0, rights, credentials) {
             Err(Errno::BrokenPipe) if flags & 8 == 0 => {
                 super::super::signal::send_kernel(&process, super::super::signal::SIGPIPE);
                 Err(Errno::BrokenPipe)
@@ -219,7 +227,7 @@ crate::syscall_handler! {
         let rights_capacity = word(&header, 48).min(MAX_RIGHTS as u64) as usize;
         let (iov, capacity) = vectors(&process, word(&header, 8), word(&header, 16))?;
         let mut delivered = false;
-        let n = target.receive(flags, capacity, |data, address, pid, passcred, rights| {
+        let n = target.receive(flags, capacity, |data, address, credentials, passcred, rights| {
             delivered = true;
             let count = data.len().min(capacity); let mut offset = 0;
             for (base, length) in &iov {
@@ -230,8 +238,7 @@ crate::syscall_handler! {
             }
             write_address(&process, word(&header, 0), address)?;
             if passcred && word(&header, 24) != 0 {
-                let mut bytes = [0; 16]; bytes[..8].copy_from_slice(&(pid as u64).to_ne_bytes());
-                write(&process, word(&header, 24), &bytes)?;
+                write(&process, word(&header, 24), &credentials.encode())?;
             }
             let status = u64::from(count < data.len()) | (u64::from(passcred) << 1) | (u64::from(target.kind == Kind::SeqPacket) << 3);
             process.receive_rights(rights, rights_capacity, flags & RIGHTS_CLOEXEC != 0, |fds, truncated| {
@@ -283,9 +290,8 @@ crate::syscall_handler! {
 crate::syscall_handler! {
     syscall_socket_peercred(_frame, fd: i32 = 0, output: u64 = 1) {
         let process = current_process()?;
-        let pid = socket(&process, fd)?.peer_pid()?;
-        let mut bytes = [0; 16]; bytes[..8].copy_from_slice(&(pid as u64).to_ne_bytes());
-        write(&process, output, &bytes)?;
+        let credentials = socket(&process, fd)?.peer_credentials()?;
+        write(&process, output, &credentials.encode())?;
         Ok(0)
     }
 }

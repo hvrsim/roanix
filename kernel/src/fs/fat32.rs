@@ -23,8 +23,8 @@ use crate::{
 use super::{
     Error, Result,
     vnode::{
-        CreateKind, DirEntry, FileSystem, FilesystemId, NodeId, SetAttr, StatFs, Vnode, VnodeAttr,
-        VnodeCache, VnodeKey, VnodeKind, VnodeOps,
+        CreateKind, DirEntry, FileSystem, FilesystemId, NodeId, Permissions, SetAttr, StatFs,
+        Vnode, VnodeAttr, VnodeCache, VnodeKey, VnodeKind, VnodeOps,
     },
 };
 
@@ -488,6 +488,8 @@ impl VnodeOps for FatNode {
 
     fn getattr(&self, vnode: &Vnode) -> Result<VnodeAttr> {
         Ok(VnodeAttr {
+            uid: 0,
+            gid: 0,
             key: vnode.key(),
             kind: self.kind,
             size: self.size,
@@ -535,7 +537,7 @@ impl VnodeOps for FatNode {
         _directory: &Vnode,
         _name: &[u8],
         _kind: CreateKind,
-        _mode: u16,
+        _permissions: Permissions,
     ) -> Result<Vnode> {
         Err(Error::ReadOnly)
     }

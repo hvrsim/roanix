@@ -12,10 +12,9 @@ index bffda86..75bcd37 100644
          ['mallinfo2',         '''#include <malloc.h>'''],
          ['execveat',          '''#include <unistd.h>'''],
 diff --git systemd-clean/rules.d/50-udev-default.rules.in systemd-workdir/rules.d/50-udev-default.rules.in
-index 6f80fee..4f271c4 100644
 --- systemd-clean/rules.d/50-udev-default.rules.in
 +++ systemd-workdir/rules.d/50-udev-default.rules.in
-@@ -35,35 +35,26 @@
+@@ -35,35 +35,33 @@
  
  ACTION!="add", GOTO="default_end"
  
@@ -24,7 +23,6 @@ index 6f80fee..4f271c4 100644
 -SUBSYSTEM=="tty", KERNEL=="tty[0-9]*|hvc[0-9]*|sclp_line[0-9]*|ttysclp[0-9]*|3270/tty[0-9]*", GROUP="tty", MODE="0620"
 -SUBSYSTEM=="vc", KERNEL=="vcs*|vcsa*", GROUP="tty"
 -KERNEL=="tty[A-Z]*[0-9]|ttymxc[0-9]*|pppox[0-9]*|ircomm[0-9]*|noz[0-9]*|rfcomm[0-9]*", GROUP="dialout"
-+# Roanix device nodes have fixed root ownership.
 +SUBSYSTEM=="tty", KERNEL=="ptmx", MODE="0666"
 +SUBSYSTEM=="tty", KERNEL=="tty", MODE="0666"
 +SUBSYSTEM=="tty", KERNEL=="tty[0-9]*|hvc[0-9]*|sclp_line[0-9]*|ttysclp[0-9]*|3270/tty[0-9]*", MODE="0620"
@@ -32,23 +30,25 @@ index 6f80fee..4f271c4 100644
 -SUBSYSTEM=="mem", KERNEL=="mem|kmem|port", GROUP="kmem", MODE="0640"
 +SUBSYSTEM=="mem", KERNEL=="mem|kmem|port", MODE="0640"
  
--SUBSYSTEM=="input", GROUP="input"
+ SUBSYSTEM=="input", GROUP="input"
  SUBSYSTEM=="input", KERNEL=="js[0-9]*", MODE="0664"
  
--SUBSYSTEM=="video4linux", GROUP="video"
--SUBSYSTEM=="graphics", GROUP="video"
+ SUBSYSTEM=="video4linux", GROUP="video"
+ SUBSYSTEM=="graphics", GROUP="video"
 -SUBSYSTEM=="drm", KERNEL!="renderD*", GROUP="video"
--SUBSYSTEM=="dvb", GROUP="video"
--SUBSYSTEM=="media", GROUP="video"
--SUBSYSTEM=="cec", GROUP="video"
-+SUBSYSTEM=="drm", KERNEL=="renderD*", MODE="{{GROUP_RENDER_MODE}}"
-+SUBSYSTEM=="kfd", MODE="{{GROUP_RENDER_MODE}}"
-+SUBSYSTEM=="accel", MODE="{{GROUP_RENDER_MODE}}"
++SUBSYSTEM=="drm", GROUP="video"
+ SUBSYSTEM=="dvb", GROUP="video"
+ SUBSYSTEM=="media", GROUP="video"
+ SUBSYSTEM=="cec", GROUP="video"
  
 -SUBSYSTEM=="drm", KERNEL=="renderD*", GROUP="render", MODE="{{GROUP_RENDER_MODE}}"
 -SUBSYSTEM=="kfd", GROUP="render", MODE="{{GROUP_RENDER_MODE}}"
 -SUBSYSTEM=="accel", GROUP="render", MODE="{{GROUP_RENDER_MODE}}"
++SUBSYSTEM=="drm", KERNEL=="renderD*", MODE="{{GROUP_RENDER_MODE}}"
++SUBSYSTEM=="kfd", GROUP="video", MODE="{{GROUP_RENDER_MODE}}"
++SUBSYSTEM=="accel", GROUP="video", MODE="{{GROUP_RENDER_MODE}}"
 -
++
 -SUBSYSTEM=="misc", KERNEL=="sgx_enclave", GROUP="sgx", MODE="0660"
 -SUBSYSTEM=="misc", KERNEL=="sgx_vepc", GROUP="sgx", MODE="0660"
 +SUBSYSTEM=="misc", KERNEL=="sgx_enclave", MODE="0660"
@@ -62,14 +62,15 @@ index 6f80fee..4f271c4 100644
    OPTIONS+="static_node=snd/seq", OPTIONS+="static_node=snd/timer"
  
  SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", MODE="0664"
-@@ -74,32 +65,8 @@
+@@ -74,32 +72,10 @@
  SUBSYSTEM=="firewire", TEST=="units", TEST!="model", \
    IMPORT{builtin}="hwdb 'ieee1394:node:ven$attr{vendor}units$attr{units}'"
  
 -SUBSYSTEM=="firewire", TEST=="units", ENV{IEEE1394_UNIT_FUNCTION_MIDI}=="1", GROUP="audio"
 -SUBSYSTEM=="firewire", TEST=="units", ENV{IEEE1394_UNIT_FUNCTION_AUDIO}=="1", GROUP="audio"
--SUBSYSTEM=="firewire", TEST=="units", ENV{IEEE1394_UNIT_FUNCTION_VIDEO}=="1", GROUP="video"
+ SUBSYSTEM=="firewire", TEST=="units", ENV{IEEE1394_UNIT_FUNCTION_VIDEO}=="1", GROUP="video"
 -
++
 -KERNEL=="parport[0-9]*", GROUP="lp"
 -SUBSYSTEM=="printer", KERNEL=="lp*", GROUP="lp"
 -SUBSYSTEM=="ppdev", GROUP="lp"
@@ -97,7 +98,7 @@ index 6f80fee..4f271c4 100644
  SUBSYSTEM=="aoe", KERNEL=="err", MODE="0440"
  
  KERNEL=="rfkill", MODE="0664"
-@@ -108,15 +75,13 @@
+@@ -108,15 +84,13 @@
  KERNEL=="fuse", MODE="0666", OPTIONS+="static_node=fuse"
  
  # The static_node is required on s390x and ppc (they are using MODULE_ALIAS)

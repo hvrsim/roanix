@@ -30,16 +30,16 @@ def module_control():
     return call
 
 
-def list_modules(control):
+def module_names(control):
     """Read a complete snapshot, retrying if the required buffer grows."""
     size = control(LIST)
     while size:
         buffer = ctypes.create_string_buffer(size)
         required = control(LIST, ctypes.addressof(buffer), size)
         if required <= size:
-            sys.stdout.buffer.write(buffer.raw[:required])
-            return
+            return buffer.raw[:required]
         size = required
+    return b""
 
 
 def open_module(path):
@@ -51,18 +51,25 @@ def open_module(path):
         if "/" in path or path in ("", ".", ".."):
             raise
         filename = path if path.endswith(".ko") else path + ".ko"
-        try:
-            return os.open(os.path.join(DRIVER_DIRECTORY, filename), flags)
-        except FileNotFoundError:
-            raise error from None
+        for directory in (DRIVER_DIRECTORY, os.path.join(DRIVER_DIRECTORY, "dynamic")):
+            try:
+                return os.open(os.path.join(directory, filename), flags)
+            except FileNotFoundError:
+                continue
+        raise error from None
 
 
 def main():
     """Dispatch one module operation."""
+    if os.geteuid() != 0:
+        print("modtool: root privileges required", file=sys.stderr)
+        return 1
+
     parser = argparse.ArgumentParser(prog="modtool", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("list", help="list resident driver modules")
     load = commands.add_parser("load", help="load a Roanix driver module")
+    load.add_argument("--if-needed", action="store_true", help="succeed if the named module is already resident")
     load.add_argument("file", metavar="FILE|NAME", help="module image path or packaged driver name")
     unload = commands.add_parser("unload", help="unload a resident driver module")
     unload.add_argument("name", metavar="NAME", help="module name shown by list")
@@ -72,11 +79,16 @@ def main():
     try:
         control = module_control()
         if args.command == "list":
-            list_modules(control)
+            sys.stdout.buffer.write(module_names(control))
         elif args.command == "load":
             fd = open_module(args.file)
             try:
-                control(LOAD, fd)
+                try:
+                    control(LOAD, fd)
+                except FileExistsError:
+                    name = os.fsencode(os.path.basename(args.file).removesuffix(".ko"))
+                    if not args.if_needed or name not in module_names(control).splitlines():
+                        raise
             finally:
                 os.close(fd)
         else:

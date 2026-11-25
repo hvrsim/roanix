@@ -31,6 +31,7 @@ pub(crate) mod tty;
 mod work;
 
 pub(crate) use error::{Error, Result};
+pub(crate) use tree::{UsbInterface, usb_generation, usb_interfaces};
 
 /// Modules that publish x86 firmware devices and interrupt routing before the VFS starts.
 #[cfg(target_arch = "x86_64")]

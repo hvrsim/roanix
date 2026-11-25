@@ -279,7 +279,7 @@ pub(super) fn wait_interruptibly(event: &Event, timeout: Option<Duration>) -> Fs
 /// Hardware backend consumed by the shared TTY line discipline.
 pub trait ConsoleBackend: Send + Sync {
     /// Opens one TTY file description.
-    fn open(&self) -> FsResult<()> {
+    fn open(&self, _flags: OpenFlags) -> FsResult<()> {
         Ok(())
     }
 
@@ -1330,13 +1330,13 @@ impl Tty {
 
 impl DeviceNodeOps for Tty {
     /// Opens the backend and starts the reader after the first successful open.
-    fn open(&self, _flags: u32) -> FsResult<usize> {
+    fn open(&self, flags: u32) -> FsResult<usize> {
         let _lifecycle = self.lifecycle_lock.lock();
         if self.state.lock().exclusive && self.opens.load(Ordering::Acquire) != 0 {
             return Err(FsError::Busy);
         }
 
-        self.backend.open()?;
+        self.backend.open(OpenFlags::from_bits_retain(flags))?;
         let previous = self.opens.fetch_add(1, Ordering::AcqRel);
         if previous == 0 {
             self.state.lock().hung_up = false;
@@ -1584,8 +1584,10 @@ impl DeviceNodeOps for Tty {
                 if !context.is_session_leader {
                     return Err(FsError::PermissionDenied);
                 }
+                let force = value == 1
+                    && proc::current().is_none_or(|process| process.credentials().is_root());
                 let mut state = self.state.lock();
-                if state.session != 0 && state.session != context.session_id && value == 0 {
+                if state.session != 0 && state.session != context.session_id && !force {
                     return Err(FsError::PermissionDenied);
                 }
                 state.session = context.session_id;

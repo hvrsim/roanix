@@ -126,12 +126,50 @@ pub struct VnodeAttr {
     pub links: u64,
     /// Unix-style permission and type-independent mode bits.
     pub mode: u16,
+    /// User ID of the inode owner.
+    pub uid: u32,
+    /// Group ID of the inode.
+    pub gid: u32,
     /// Access timestamp in nanoseconds since the Unix epoch.
     pub accessed_ns: i64,
     /// Content modification timestamp in nanoseconds since the Unix epoch.
     pub modified_ns: i64,
     /// Metadata change timestamp in nanoseconds since the Unix epoch.
     pub changed_ns: i64,
+}
+
+/// Mode and ownership assigned before an inode is linked into its directory.
+#[derive(Clone, Copy)]
+pub struct Permissions {
+    /// Mode bits assigned at creation.
+    pub mode: u16,
+    /// User ID of the inode owner.
+    pub uid: u32,
+    /// Group ID of the inode.
+    pub gid: u32,
+}
+
+impl Permissions {
+    /// Creates initial metadata for a root-owned inode.
+    pub const fn root(mode: u16) -> Self {
+        Self {
+            mode,
+            uid: 0,
+            gid: 0,
+        }
+    }
+
+    pub(super) fn update(&mut self, attr: SetAttr) {
+        if let Some(mode) = attr.mode {
+            self.mode = mode & 0o7777;
+        }
+        if let Some(uid) = attr.uid {
+            self.uid = uid;
+        }
+        if let Some(gid) = attr.gid {
+            self.gid = gid;
+        }
+    }
 }
 
 /// Optional metadata changes requested by the caller.
@@ -141,6 +179,10 @@ pub struct SetAttr {
     pub size: Option<u64>,
     /// New permission bits.
     pub mode: Option<u16>,
+    /// New user ID of the inode owner.
+    pub uid: Option<u32>,
+    /// New group ID of the inode.
+    pub gid: Option<u32>,
     /// New access time in nanoseconds since the Unix epoch.
     pub accessed_ns: Option<i64>,
     /// New modification time in nanoseconds since the Unix epoch.
@@ -188,7 +230,12 @@ impl FileTimes {
     }
 
     pub(super) fn update(&self, attr: SetAttr) {
-        if attr.mode.is_none() && attr.accessed_ns.is_none() && attr.modified_ns.is_none() {
+        if attr.mode.is_none()
+            && attr.uid.is_none()
+            && attr.gid.is_none()
+            && attr.accessed_ns.is_none()
+            && attr.modified_ns.is_none()
+        {
             return;
         }
         let mut times = self.0.lock();
@@ -354,7 +401,7 @@ pub trait VnodeOps: Any + Send + Sync {
         _directory: &Vnode,
         _name: &[u8],
         _kind: CreateKind,
-        _mode: u16,
+        _permissions: Permissions,
     ) -> Result<Vnode> {
         Err(Error::NotDirectory)
     }
@@ -392,6 +439,38 @@ pub trait VnodeOps: Any + Send + Sync {
             .memory_object()?
             .read_into(offset, sink)
             .map_err(Error::from)
+    }
+
+    /// Snapshots an executable's contents together with its metadata.
+    ///
+    /// Writable filesystems must serialize this snapshot against modification
+    /// and revoke set-ID bits before granting writable mappings.
+    fn read_executable(&self, vnode: &Vnode) -> Result<(VnodeAttr, Vec<u8>)> {
+        let attrs = self.getattr(vnode)?;
+        let size = usize::try_from(attrs.size).map_err(|_| Error::FileTooLarge)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(size)
+            .map_err(|_| Error::OutOfMemory)?;
+        bytes.resize(size, 0);
+        let mut offset = 0;
+        while offset < size {
+            let read = self.read_at(
+                vnode,
+                offset as u64,
+                &mut IoSink::kernel(&mut bytes[offset..]),
+            )?;
+            if read == 0 {
+                return Err(Error::Io);
+            }
+            offset += read;
+        }
+        Ok((attrs, bytes))
+    }
+
+    /// Retains metadata restrictions for the lifetime of a shared writable mapping.
+    fn begin_shared_write(&self) -> Result<Option<Arc<()>>> {
+        Ok(None)
     }
 
     /// Reads file data with the originating open flags.
@@ -663,9 +742,17 @@ impl Vnode {
     }
 
     /// Creates a direct child.
-    pub(super) fn create(&self, name: &[u8], kind: CreateKind, mode: u16) -> Result<Self> {
+    pub(super) fn create(
+        &self,
+        name: &[u8],
+        kind: CreateKind,
+        permissions: Permissions,
+    ) -> Result<Self> {
         let mutation = self.mutate_name(name);
-        let child = self.inner.operations.create(self, name, kind, mode)?;
+        let child = self
+            .inner
+            .operations
+            .create(self, name, kind, permissions)?;
         drop(mutation);
         let mask = crate::proc::inotify::IN_CREATE
             | if child.kind() == VnodeKind::Directory {
@@ -781,6 +868,23 @@ impl Vnode {
             );
         }
         Ok(())
+    }
+
+    pub(crate) fn read_executable(&self) -> Result<(VnodeAttr, Vec<u8>)> {
+        let snapshot = self.inner.operations.read_executable(self)?;
+        if !snapshot.1.is_empty() {
+            crate::proc::inotify::notify(
+                self.key(),
+                self.inotify_mask(crate::proc::inotify::IN_ACCESS),
+                0,
+                None,
+            );
+        }
+        Ok(snapshot)
+    }
+
+    pub(crate) fn begin_shared_write(&self) -> Result<Option<Arc<()>>> {
+        self.inner.operations.begin_shared_write()
     }
 
     /// Reads bytes at an explicit offset.

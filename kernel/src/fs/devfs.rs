@@ -1,6 +1,7 @@
 //! Kernel-owned device filesystem.
 
 use crate::sys::event::EventSource;
+use crate::sys::smp::IrqSpinLock;
 
 use alloc::{
     boxed::Box,
@@ -11,7 +12,7 @@ use alloc::{
 };
 use core::{
     any::Any,
-    sync::atomic::{AtomicU16, AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use crate::{
@@ -24,8 +25,8 @@ use super::{
     path,
     vnode::{
         CreateKind, DirEntry, FileSystem, FileTimes, FilesystemId, IoctlContext, NodeId,
-        PollEvents, SetAttr, StatFs, TerminalState, Vnode, VnodeAttr, VnodeKey, VnodeKind,
-        VnodeOps,
+        Permissions, PollEvents, SetAttr, StatFs, TerminalState, Vnode, VnodeAttr, VnodeKey,
+        VnodeKind, VnodeOps,
     },
 };
 
@@ -500,7 +501,7 @@ struct DevfsNode {
     filesystem: Weak<Devfs>,
     id: DevNodeId,
     kind: VnodeKind,
-    mode: AtomicU16,
+    permissions: IrqSpinLock<Permissions>,
     links: AtomicU64,
     times: FileTimes,
     lifecycle: AtomicU64,
@@ -685,6 +686,15 @@ impl Devfs {
             .ok_or(Error::NotFound)
     }
 
+    pub(crate) fn vnode(&self, node: DevNodeId) -> Result<Vnode> {
+        self.state
+            .lock()
+            .records
+            .get(&node)
+            .map(|record| record.vnode.clone())
+            .ok_or(Error::NotFound)
+    }
+
     /// Returns the names of every entry directly below `parent`.
     pub fn child_names(&self, parent: DevNodeId) -> Result<Vec<Arc<[u8]>>> {
         Ok(self
@@ -838,7 +848,7 @@ impl Devfs {
                 filesystem: Arc::downgrade(self),
                 id,
                 kind,
-                mode: AtomicU16::new(mode),
+                permissions: IrqSpinLock::new(Permissions::root(mode)),
                 links: AtomicU64::new(links),
                 times: FileTimes::new(),
                 lifecycle: AtomicU64::new(0),
@@ -1044,7 +1054,7 @@ impl VnodeOps for DevfsNode {
         _directory: &Vnode,
         _name: &[u8],
         _kind: CreateKind,
-        _mode: u16,
+        _permissions: Permissions,
     ) -> Result<Vnode> {
         self.reject_mutation()
     }
@@ -1077,12 +1087,15 @@ impl VnodeOps for DevfsNode {
             }
         };
         let times = self.times.snapshot();
+        let permissions = *self.permissions.lock();
         Ok(VnodeAttr {
             key: vnode.key(),
             kind: self.kind,
             size,
             links: self.links.load(Ordering::Acquire),
-            mode: self.mode.load(Ordering::Acquire),
+            mode: permissions.mode,
+            uid: permissions.uid,
+            gid: permissions.gid,
             accessed_ns: times.accessed_ns,
             modified_ns: times.modified_ns,
             changed_ns: times.changed_ns,
@@ -1094,9 +1107,7 @@ impl VnodeOps for DevfsNode {
         if attr.size.is_some() {
             return Err(Error::Unsupported);
         }
-        if let Some(mode) = attr.mode {
-            self.mode.store(mode, Ordering::Release);
-        }
+        self.permissions.lock().update(attr);
         self.times.update(attr);
         Ok(())
     }
@@ -1357,6 +1368,17 @@ pub(crate) fn remount_global() -> Result<()> {
     let filesystem: Arc<dyn FileSystem> = global()?.clone();
     super::mount(b"/dev", filesystem)?;
     Ok(())
+}
+
+// PTY nodes have fixed names. Their metadata is reset for each allocation.
+pub(crate) fn reset_pty_permissions(vnode: &Vnode, uid: u32, gid: u32) -> Result<()> {
+    let _mutation = super::namespace::topology();
+    vnode.setattr(SetAttr {
+        mode: Some(0o620),
+        uid: Some(uid),
+        gid: Some(gid),
+        ..Default::default()
+    })
 }
 
 fn node_operations(vnode: &Vnode) -> Result<&DevfsNode> {

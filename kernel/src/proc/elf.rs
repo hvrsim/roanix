@@ -10,14 +10,14 @@ use xmas_elf::{
 };
 
 use crate::{
-    fs::{self, FileRef, OpenFlags},
+    fs::{self, PathAnchor},
     mem::{
         ObjectKind, PAGE_SIZE, USER_ADDRESS_MAX, VirtAddr, VmBacking, VmInheritance, VmMapping,
         VmObject, VmPlacement, VmProtection, VmSpace, align_down,
     },
 };
 
-use super::{Error, ProcessExecutable, Result};
+use super::{Error, ProcessExecutable, Result, credentials::Credentials};
 
 const INTERPRETER_BASE: u64 = 0x4000_0000;
 const PIE_BASE: u64 = 0x2000_0000;
@@ -46,6 +46,7 @@ pub(super) struct LoadedProgram {
     pub executable: ProcessExecutable,
     pub entry: u64,
     pub stack: u64,
+    pub credentials: Credentials,
 }
 
 struct Segment {
@@ -76,6 +77,8 @@ struct LoadedElf {
 }
 
 pub(super) fn load<A: AsRef<[u8]>, E: AsRef<[u8]>>(
+    base: &PathAnchor,
+    credentials: &Credentials,
     path: &[u8],
     arguments: &[A],
     environment: &[E],
@@ -84,8 +87,8 @@ pub(super) fn load<A: AsRef<[u8]>, E: AsRef<[u8]>>(
     let mut argument_bytes: Vec<Vec<u8>> =
         arguments.iter().map(|arg| arg.as_ref().to_vec()).collect();
     let mut scripts = 0;
-    let executable = loop {
-        let file = fs::open(&executable_path, OpenFlags::READ, 0)?;
+    let (executable, attributes, main_bytes) = loop {
+        let file = fs::vfs::open_executable(credentials, base, &executable_path)?;
         let mut header = [0; SCRIPT_HEADER_SIZE];
         let mut length = 0;
         while length < header.len() {
@@ -100,7 +103,9 @@ pub(super) fn load<A: AsRef<[u8]>, E: AsRef<[u8]>>(
         }
         let header = &header[..length];
         if !header.starts_with(b"#!") {
-            break file;
+            let (attributes, bytes) = file.vnode().read_executable()?;
+            fs::vfs::check_mode(credentials, attributes, fs::vfs::SEARCH)?;
+            break (file, attributes, bytes);
         }
         if scripts == MAX_SCRIPT_INTERPRETERS {
             return Err(fs::Error::SymlinkLoop.into());
@@ -128,13 +133,25 @@ pub(super) fn load<A: AsRef<[u8]>, E: AsRef<[u8]>>(
         script_arguments.push(executable_path);
         script_arguments.extend(argument_bytes.into_iter().skip(1));
         argument_bytes = script_arguments;
-        executable_path = super::current().map_or_else(
-            || interpreter.to_vec(),
-            |process| process.resolve_path(interpreter),
-        );
+        executable_path = interpreter.to_vec();
     };
     let address_space = VmSpace::new()?;
-    let main_bytes = read_file(&executable)?;
+    let mut exec_credentials = credentials.clone();
+    if scripts == 0 {
+        if attributes.mode & 0o4000 != 0 {
+            exec_credentials.users.effective = attributes.uid;
+        }
+        if attributes.mode & 0o2000 != 0 && attributes.mode & 0o010 != 0 {
+            exec_credentials.groups.effective = attributes.gid;
+        }
+    }
+    let changed_identity = exec_credentials.users.effective != credentials.users.effective
+        || exec_credentials.groups.effective != credentials.groups.effective;
+    exec_credentials.inspectable = !changed_identity
+        && exec_credentials.users.real == exec_credentials.users.effective
+        && exec_credentials.groups.real == exec_credentials.groups.effective;
+    exec_credentials.users.saved = exec_credentials.users.effective;
+    exec_credentials.groups.saved = exec_credentials.groups.effective;
     let main_spec = parse_elf(&main_bytes)?;
     let main_base = if main_spec.image_type == ElfType::SharedObject {
         PIE_BASE
@@ -144,8 +161,12 @@ pub(super) fn load<A: AsRef<[u8]>, E: AsRef<[u8]>>(
     let main = map_elf(&address_space, &main_bytes, &main_spec, main_base)?;
 
     let (entry, interpreter_base) = if let Some(interpreter) = &main_spec.interpreter {
-        let interpreter_file = fs::open(interpreter.as_bytes(), OpenFlags::READ, 0)?;
-        let interpreter_bytes = read_file(&interpreter_file)?;
+        if changed_identity && !interpreter.starts_with('/') {
+            return Err(Error::InvalidElf("set-ID ELF uses a relative interpreter"));
+        }
+        let interpreter_file = fs::vfs::open_executable(credentials, base, interpreter.as_bytes())?;
+        let (attributes, interpreter_bytes) = interpreter_file.vnode().read_executable()?;
+        fs::vfs::check_mode(credentials, attributes, fs::vfs::SEARCH)?;
         let interpreter_spec = parse_elf(&interpreter_bytes)?;
         if interpreter_spec.image_type != ElfType::SharedObject {
             return Err(Error::UnsupportedElf);
@@ -170,6 +191,7 @@ pub(super) fn load<A: AsRef<[u8]>, E: AsRef<[u8]>>(
         &environment_refs,
         &main,
         interpreter_base,
+        &exec_credentials,
     )?;
     // The successful stack build bounds the total size of the argument strings.
     let mut command_line = Vec::new();
@@ -188,25 +210,8 @@ pub(super) fn load<A: AsRef<[u8]>, E: AsRef<[u8]>>(
         },
         entry,
         stack,
+        credentials: exec_credentials,
     })
-}
-
-fn read_file(file: &FileRef) -> Result<Vec<u8>> {
-    let size =
-        usize::try_from(file.getattr()?.size).map_err(|_| Error::InvalidElf("file too large"))?;
-    let mut bytes = vec![0u8; size];
-    let mut offset = 0usize;
-    while offset < bytes.len() {
-        let read = file.read_at(
-            offset as u64,
-            &mut crate::mem::IoSink::kernel(&mut bytes[offset..]),
-        )?;
-        if read == 0 {
-            return Err(Error::InvalidElf("unexpected end of file"));
-        }
-        offset += read;
-    }
-    Ok(bytes)
 }
 
 fn parse_elf(bytes: &[u8]) -> Result<ElfSpec> {
@@ -382,6 +387,7 @@ fn map_elf(
                 object,
                 offset: 0,
                 private: true,
+                shared_writer: None,
             },
         })?;
     }
@@ -432,6 +438,7 @@ fn build_stack(
     environment: &[&[u8]],
     main: &LoadedElf,
     interpreter_base: u64,
+    credentials: &Credentials,
 ) -> Result<u64> {
     if arguments.is_empty() {
         return Err(Error::InvalidArgument);
@@ -477,15 +484,15 @@ fn build_stack(
         AT_ENTRY,
         main.entry,
         AT_UID,
-        0,
+        u64::from(credentials.users.real),
         AT_EUID,
-        0,
+        u64::from(credentials.users.effective),
         AT_GID,
-        0,
+        u64::from(credentials.groups.real),
         AT_EGID,
-        0,
+        u64::from(credentials.groups.effective),
         AT_SECURE,
-        0,
+        u64::from(!credentials.inspectable),
         AT_RANDOM,
         random_pointer,
         AT_EXECFN,
@@ -522,6 +529,7 @@ fn build_stack(
             object,
             offset: 0,
             private: true,
+            shared_writer: None,
         },
     })?;
     Ok(stack_base + cursor as u64)

@@ -85,11 +85,48 @@ struct Binding {
     _location: Option<(Vnode, PathAnchor)>,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct SocketCredentials {
+    pid: usize,
+    uid: u32,
+    gid: u32,
+}
+
+impl SocketCredentials {
+    const KERNEL: Self = Self {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+
+    fn from_process(process: &super::Process, effective: bool) -> Self {
+        let credentials = process.credentials();
+        let (uid, gid) = if effective {
+            (credentials.users.effective, credentials.groups.effective)
+        } else {
+            (credentials.users.real, credentials.groups.real)
+        };
+        Self {
+            pid: process.pid(),
+            uid,
+            gid,
+        }
+    }
+
+    fn encode(self) -> [u8; 16] {
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&(self.pid as u64).to_ne_bytes());
+        bytes[8..12].copy_from_slice(&self.uid.to_ne_bytes());
+        bytes[12..16].copy_from_slice(&self.gid.to_ne_bytes());
+        bytes
+    }
+}
+
 struct Packet {
     data: Vec<u8>,
     offset: usize,
     address: Address,
-    pid: usize,
+    credentials: SocketCredentials,
     rights: Vec<DescriptorEntry>,
 }
 impl Packet {
@@ -152,14 +189,19 @@ impl UnixSocket {
         })
     }
 
-    pub(crate) fn pair(kind: Kind, nonblocking: bool, pid: usize) -> (Arc<Self>, Arc<Self>) {
+    pub(crate) fn pair(
+        kind: Kind,
+        nonblocking: bool,
+        process: &super::Process,
+    ) -> (Arc<Self>, Arc<Self>) {
         let a = Self::new(kind, nonblocking);
         let b = Self::new(kind, nonblocking);
         a.state.lock().peer = Some(Arc::downgrade(&b));
         b.state.lock().peer = Some(Arc::downgrade(&a));
         if matches!(kind, Kind::Stream | Kind::SeqPacket) {
-            a.state.lock().stream = StreamState::Connected(Connection::unnamed(pid));
-            b.state.lock().stream = StreamState::Connected(Connection::unnamed(pid));
+            let credentials = SocketCredentials::from_process(process, true);
+            a.state.lock().stream = StreamState::Connected(Connection::unnamed(credentials));
+            b.state.lock().stream = StreamState::Connected(Connection::unnamed(credentials));
         }
         (a, b)
     }
@@ -212,6 +254,7 @@ impl UnixSocket {
             Address::Path(path) => {
                 let process = super::current().ok_or(Errno::Invalid)?;
                 let location = crate::fs::vfs::create_socket_at(
+                    &process.credentials(),
                     &process.cwd_anchor(),
                     path,
                     0o777 & !process.umask(),
@@ -245,14 +288,14 @@ impl UnixSocket {
             Address::Abstract(bytes) => Name::Abstract(bytes.clone()),
             Address::Path(path) => {
                 let process = super::current().ok_or(Errno::Invalid)?;
-                let anchor = crate::fs::resolve_at(&process.cwd_anchor(), path, true)
+                let credentials = process.credentials();
+                let anchor = crate::fs::resolve_at(&credentials, &process.cwd_anchor(), path, true)
                     .map_err(map_fs_error)?;
                 if anchor.vnode().kind() != VnodeKind::Socket {
                     return Err(Errno::ConnectionRefused);
                 }
-                if anchor.vnode().getattr().map_err(map_fs_error)?.mode & 0o222 == 0 {
-                    return Err(Errno::Access);
-                }
+                crate::fs::vfs::check_access(&credentials, anchor.vnode(), crate::fs::vfs::WRITE)
+                    .map_err(map_fs_error)?;
                 Name::Inode(anchor.vnode().key())
             }
             Address::Unnamed => return Err(Errno::DestinationRequired),
@@ -327,13 +370,14 @@ impl UnixSocket {
         destination: Option<&Address>,
         nonblock: bool,
         rights: Vec<DescriptorEntry>,
+        credentials: SocketCredentials,
     ) -> Result<usize> {
         let process = super::current().ok_or(Errno::Invalid)?;
         if self.is_uevent() {
             if !rights.is_empty() {
                 return Err(Errno::NotSupported);
             }
-            return self.send_uevent(data, destination);
+            return self.send_uevent(data, destination, &process, credentials);
         }
         let connected = self.is_stream();
         let stream = self.kind == Kind::Stream;
@@ -446,7 +490,7 @@ impl UnixSocket {
                         },
                         offset: 0,
                         address,
-                        pid: process.pid(),
+                        credentials,
                         rights,
                     };
                     state.bytes += weight;
@@ -466,7 +510,13 @@ impl UnixSocket {
         }
     }
 
-    fn send_uevent(&self, data: Vec<u8>, destination: Option<&Address>) -> Result<usize> {
+    fn send_uevent(
+        &self,
+        data: Vec<u8>,
+        destination: Option<&Address>,
+        process: &super::Process,
+        credentials: SocketCredentials,
+    ) -> Result<usize> {
         if data.len() > MAX_MESSAGE {
             return Err(Errno::MessageSize);
         }
@@ -500,14 +550,13 @@ impl UnixSocket {
         let Address::Netlink { port, groups } = destination else {
             return Err(Errno::ProtocolType);
         };
-        if groups & !2 != 0 {
+        if groups & !2 != 0 || !process.credentials().is_root() {
             return Err(Errno::Permission);
         }
         let Address::Netlink { port: sender, .. } = source else {
             return Err(Errno::Invalid);
         };
-        let pid = super::current().ok_or(Errno::Invalid)?.pid();
-        deliver_uevent(&data, port, groups, sender, pid)?;
+        deliver_uevent(&data, port, groups, sender, credentials)?;
         Ok(data.len())
     }
 
@@ -515,7 +564,13 @@ impl UnixSocket {
         &self,
         flags: u64,
         capacity: usize,
-        mut deliver: impl FnMut(&[u8], &Address, usize, bool, &[DescriptorEntry]) -> Result<usize>,
+        mut deliver: impl FnMut(
+            &[u8],
+            &Address,
+            SocketCredentials,
+            bool,
+            &[DescriptorEntry],
+        ) -> Result<usize>,
     ) -> Result<usize> {
         if self.kind == Kind::Stream {
             return self.receive_stream(flags, capacity, deliver);
@@ -535,7 +590,7 @@ impl UnixSocket {
                     let count = deliver(
                         &packet.data,
                         &packet.address,
-                        packet.pid,
+                        packet.credentials,
                         state.passcred,
                         &packet.rights,
                     )?;
@@ -581,7 +636,9 @@ impl UnixSocket {
         }
         let mut data = alloc::vec![0; source.len().min(MAX_MESSAGE)];
         source.load(0, &mut data).map_err(|_| Errno::Fault)?;
-        let result = self.send(data, None, false, Vec::new());
+        let process = super::current().ok_or(Errno::Invalid)?;
+        let credentials = SocketCredentials::from_process(&process, false);
+        let result = self.send(data, None, false, Vec::new(), credentials);
         if matches!(result, Err(Errno::BrokenPipe))
             && let Some(process) = super::current()
         {
@@ -766,10 +823,16 @@ impl UnixSocket {
 
 /// Broadcasts a kernel device event to NETLINK_KOBJECT_UEVENT subscribers.
 pub(crate) fn broadcast_uevent(data: &[u8]) {
-    let _ = deliver_uevent(data, 0, 1, 0, 0);
+    let _ = deliver_uevent(data, 0, 1, 0, SocketCredentials::KERNEL);
 }
 
-fn deliver_uevent(data: &[u8], port: u32, groups: u32, sender: u32, pid: usize) -> Result<()> {
+fn deliver_uevent(
+    data: &[u8],
+    port: u32,
+    groups: u32,
+    sender: u32,
+    credentials: SocketCredentials,
+) -> Result<()> {
     let targets: Vec<_> = names()
         .lock()
         .iter()
@@ -807,7 +870,7 @@ fn deliver_uevent(data: &[u8], port: u32, groups: u32, sender: u32, pid: usize) 
                     port: sender,
                     groups,
                 },
-                pid,
+                credentials,
                 rights: Vec::new(),
             });
         }

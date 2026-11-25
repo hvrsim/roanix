@@ -3,7 +3,7 @@
 //! Handlers validate the native ABI and translate userspace memory before
 //! calling the clock and scheduler. Relative waits share a monotonic deadline
 //! path. Absolute realtime waits also observe clock changes. Final machine
-//! transitions are serialized and require PID 1.
+//! transitions are serialized and require a privileged PID 1.
 
 use alloc::{sync::Arc, vec};
 use core::{
@@ -51,7 +51,8 @@ const PRIO_USER: u64 = 2;
 
 crate::syscall_handler! {
     syscall_system_power(_frame, action: u64 = 0) {
-        if current_process()?.pid() != 1 {
+        let process = current_process()?;
+        if process.pid() != 1 || !process.credentials().is_root() {
             return Err(Errno::Permission);
         }
         transition_power(action)?;
@@ -132,7 +133,9 @@ crate::syscall_handler! {
 
 crate::syscall_handler! {
     syscall_clock_set(_frame, clock_id: u64 = 0, seconds: i64 = 1, nanoseconds: i64 = 2) {
-        // The current credential model represents all callers as root.
+        if !current_process()?.credentials().is_root() {
+            return Err(Errno::Permission);
+        }
         if clock_id != CLOCK_REALTIME || seconds < 0 || !(0..NSEC_PER_SEC as i64).contains(&nanoseconds) {
             return Err(Errno::Invalid);
         }
@@ -288,6 +291,17 @@ crate::syscall_handler! {
 crate::syscall_handler! {
     syscall_sched_setaffinity(_frame, id: i32 = 0, size: usize = 1, input: u64 = 2) {
         let tid = affinity_tid(id)?;
+        let caller = current_process()?;
+        let credentials = caller.credentials();
+        if !credentials.is_root() && !sched::thread_belongs_to(tid, caller.pid()) {
+            let target = sched::thread_process(tid).ok_or(Errno::NoProcess)?;
+            let target = target.credentials();
+            if credentials.users.effective != target.users.real
+                && credentials.users.effective != target.users.effective
+            {
+                return Err(Errno::Permission);
+            }
+        }
         let mut mask = vec![0; size.min(affinity_mask_size())];
         if mask.is_empty() {
             return Err(Errno::Invalid);
@@ -322,7 +336,9 @@ crate::syscall_handler! {
 
 crate::syscall_handler! {
     syscall_system_sethostname(_frame, name: u64 = 0, length: u64 = 1) {
-        // The current credential model represents all callers as root.
+        if !current_process()?.credentials().is_root() {
+            return Err(Errno::Permission);
+        }
         if length >= UTSNAME_FIELD_SIZE as u64 {
             return Err(Errno::Invalid);
         }

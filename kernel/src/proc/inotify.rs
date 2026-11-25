@@ -332,7 +332,9 @@ crate::syscall_handler! {
         };
         validate_mask(mask)?;
         let path = read_user_path(&process, path)?;
+        let credentials = process.credentials();
         let anchor = fs::resolve_at(
+            &credentials,
             &process.cwd_anchor(),
             &path,
             mask & IN_DONT_FOLLOW == 0,
@@ -341,6 +343,7 @@ crate::syscall_handler! {
         if mask & IN_ONLYDIR != 0 && anchor.vnode().kind() != VnodeKind::Directory {
             return Err(Errno::NotDirectory);
         }
+        fs::vfs::check_access(&credentials, anchor.vnode(), fs::vfs::READ).map_err(map_fs_error)?;
         Ok(inotify.add_watch(anchor.vnode().key(), mask)? as u64)
     }
 }

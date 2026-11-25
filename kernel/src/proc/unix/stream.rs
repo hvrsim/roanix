@@ -5,16 +5,16 @@ use super::*;
 pub(super) struct Connection {
     pub local: Address,
     pub remote: Address,
-    pub pid: usize,
+    pub(super) credentials: SocketCredentials,
     pub eof: bool,
     pub closed: bool,
 }
 impl Connection {
-    pub fn unnamed(pid: usize) -> Self {
+    pub fn unnamed(credentials: SocketCredentials) -> Self {
         Self {
             local: Address::Unnamed,
             remote: Address::Unnamed,
-            pid,
+            credentials,
             eof: false,
             closed: false,
         }
@@ -26,7 +26,7 @@ pub(super) enum StreamState {
     Listening {
         backlog: usize,
         pending: VecDeque<Arc<UnixSocket>>,
-        pid: usize,
+        credentials: SocketCredentials,
     },
     Connected(Connection),
 }
@@ -51,6 +51,7 @@ impl UnixSocket {
             return Err(Errno::NotSupported);
         }
         let process = super::super::current().ok_or(Errno::Invalid)?;
+        let credentials = SocketCredentials::from_process(&process, true);
         let _naming = self.naming.lock();
         let mut state = self.state.lock();
         if state.closed {
@@ -65,16 +66,16 @@ impl UnixSocket {
                 state.stream = StreamState::Listening {
                     backlog,
                     pending: VecDeque::new(),
-                    pid: process.pid(),
+                    credentials,
                 }
             }
             StreamState::Listening {
                 backlog: limit,
-                pid,
+                credentials: peer_credentials,
                 ..
             } => {
                 *limit = backlog;
-                *pid = process.pid();
+                *peer_credentials = credentials;
             }
             _ => return Err(Errno::Invalid),
         }
@@ -85,6 +86,7 @@ impl UnixSocket {
 
     pub(super) fn connect_stream(self: &Arc<Self>, address: &Address) -> Result<()> {
         let process = super::super::current().ok_or(Errno::Invalid)?;
+        let credentials = SocketCredentials::from_process(&process, true);
         let listener;
         let local;
         {
@@ -127,12 +129,12 @@ impl UnixSocket {
                     .as_ref()
                     .map(|b| b.address.clone())
                     .unwrap_or(Address::Unnamed);
-                let (backlog, count, pid) = match &server.stream {
+                let (backlog, count, peer_credentials) = match &server.stream {
                     StreamState::Listening {
                         backlog,
                         pending,
-                        pid,
-                    } => (*backlog, pending.len(), *pid),
+                        credentials,
+                    } => (*backlog, pending.len(), *credentials),
                     _ => return Err(Errno::ConnectionRefused),
                 };
                 // A self-connect cannot reach this point: this endpoint is in
@@ -153,7 +155,7 @@ impl UnixSocket {
                         child.stream = StreamState::Connected(Connection {
                             local: remote.clone(),
                             remote: local.clone(),
-                            pid: process.pid(),
+                            credentials,
                             eof: false,
                             closed: false,
                         });
@@ -162,7 +164,7 @@ impl UnixSocket {
                     client.stream = StreamState::Connected(Connection {
                         local,
                         remote,
-                        pid,
+                        credentials: peer_credentials,
                         eof: false,
                         closed: false,
                     });
@@ -223,9 +225,9 @@ impl UnixSocket {
         }
     }
 
-    pub(crate) fn peer_pid(&self) -> Result<usize> {
+    pub(super) fn peer_credentials(&self) -> Result<SocketCredentials> {
         match &self.state.lock().stream {
-            StreamState::Connected(connection) if self.is_stream() => Ok(connection.pid),
+            StreamState::Connected(connection) if self.is_stream() => Ok(connection.credentials),
             _ => Err(Errno::NotConnected),
         }
     }
@@ -245,7 +247,13 @@ impl UnixSocket {
         &self,
         flags: u64,
         capacity: usize,
-        mut deliver: impl FnMut(&[u8], &Address, usize, bool, &[DescriptorEntry]) -> Result<usize>,
+        mut deliver: impl FnMut(
+            &[u8],
+            &Address,
+            SocketCredentials,
+            bool,
+            &[DescriptorEntry],
+        ) -> Result<usize>,
     ) -> Result<usize> {
         if capacity == 0 {
             return Ok(0);
@@ -262,7 +270,7 @@ impl UnixSocket {
                     return Err(Errno::NotConnected);
                 };
                 if let Some(first) = state.queue.front() {
-                    let pid = first.pid;
+                    let credentials = first.credentials;
                     let limit = capacity.min(MAX_MESSAGE);
                     let first_data = &first.data[first.offset..];
                     let mut joined = Vec::new();
@@ -273,7 +281,9 @@ impl UnixSocket {
                         &first_data[..first_data.len().min(limit)]
                     } else {
                         for packet in &state.queue {
-                            if !packet.rights.is_empty() || (state.passcred && packet.pid != pid) {
+                            if !packet.rights.is_empty()
+                                || (state.passcred && packet.credentials != credentials)
+                            {
                                 break;
                             }
                             let part = &packet.data[packet.offset..];
@@ -285,8 +295,13 @@ impl UnixSocket {
                         }
                         &joined
                     };
-                    let count =
-                        deliver(data, &connection.remote, pid, state.passcred, &first.rights)?;
+                    let count = deliver(
+                        data,
+                        &connection.remote,
+                        credentials,
+                        state.passcred,
+                        &first.rights,
+                    )?;
                     if flags & PEEK == 0 {
                         let mut remaining = count;
                         let mut released = 0;

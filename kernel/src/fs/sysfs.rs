@@ -1,7 +1,7 @@
 //! Live device metadata for libudev and the device manager.
 //!
-//! The device namespace is derived from devfs under its registry lock, so
-//! device removal and name reuse cannot expose stale enumeration entries.
+//! Device nodes come from devfs, and USB interfaces come from the hardware
+//! tree so userspace can enumerate them before a class driver binds.
 
 use super::vnode::{
     DirEntry, FileSystem, FilesystemId, NodeId, StatFs, Vnode, VnodeAttr, VnodeCache, VnodeKey,
@@ -12,6 +12,7 @@ use super::{
     devfs::{self, DeviceInfo, DeviceNodeKind},
 };
 use crate::{
+    device::{self, UsbInterface},
     mem::{IoSink, IoSource},
     sys::sync::{Mutex, Once},
 };
@@ -42,7 +43,6 @@ pub(crate) fn emit(action: &str, device: &DeviceInfo) {
 }
 
 fn emit_full(action: &str, device: &DeviceInfo, parent: bool, uuid: Option<&str>) {
-    let sequence = SEQUENCE.fetch_add(1, core::sync::atomic::Ordering::AcqRel) + 1;
     let mut path = device.syspath();
     if parent {
         path.truncate(path.rfind('/').unwrap_or(path.len()));
@@ -52,9 +52,23 @@ fn emit_full(action: &str, device: &DeviceInfo, parent: bool, uuid: Option<&str>
     } else {
         Data::Uevent(device.clone()).bytes()
     };
+    broadcast(action, &path, device.subsystem(), metadata, uuid);
+}
+
+fn usb_name(interface: UsbInterface) -> String {
+    format!("interface-{}", interface.id)
+}
+
+/// Broadcasts an interface event for udev hotplug or coldplug.
+pub(crate) fn emit_usb(action: &str, interface: UsbInterface, uuid: Option<&str>) {
+    let path = format!("devices/virtual/usb/{}", usb_name(interface));
+    broadcast(action, &path, "usb", Data::Usb(interface).bytes(), uuid);
+}
+
+fn broadcast(action: &str, path: &str, subsystem: &str, metadata: Vec<u8>, uuid: Option<&str>) {
+    let sequence = SEQUENCE.fetch_add(1, core::sync::atomic::Ordering::AcqRel) + 1;
     let mut payload = format!(
-        "{action}@/{path}\0ACTION={action}\0DEVPATH=/{path}\0SUBSYSTEM={}\0SEQNUM={sequence}\0",
-        device.subsystem()
+        "{action}@/{path}\0ACTION={action}\0DEVPATH=/{path}\0SUBSYSTEM={subsystem}\0SEQNUM={sequence}\0"
     )
     .into_bytes();
     if let Some(uuid) = uuid {
@@ -84,6 +98,7 @@ enum Data {
     Link(String),
     File(Vec<u8>),
     Uevent(DeviceInfo),
+    Usb(UsbInterface),
     InputParent(DeviceInfo),
     InputAttribute(DeviceInfo, &'static str),
 }
@@ -112,6 +127,10 @@ impl Data {
             Self::File(bytes) => bytes.clone(),
             Self::Sequence => {
                 format!("{}\n", SEQUENCE.load(core::sync::atomic::Ordering::Acquire)).into_bytes()
+            }
+            Self::Usb(interface) => {
+                let [_, class, subclass, protocol] = interface.class.to_be_bytes();
+                format!("DEVTYPE=usb_interface\nINTERFACE={class}/{subclass}/{protocol}\n").into_bytes()
             }
             Self::Uevent(device) => {
                 let (major, minor) = device.numbers();
@@ -158,18 +177,18 @@ fn directory(tree: &mut Tree, path: &str, generation: u64) {
     insert(tree, String::from(path), generation, Data::Directory);
 }
 
-static TREE: Once<Mutex<(u64, Arc<Tree>)>> = Once::new();
+static TREE: Once<Mutex<((u64, u64), Arc<Tree>)>> = Once::new();
 
 fn tree() -> Result<Arc<Tree>> {
-    let cache = TREE.call_once(|| Mutex::new((u64::MAX, Arc::new(Tree::new()))));
+    let cache = TREE.call_once(|| Mutex::new(((u64::MAX, u64::MAX), Arc::new(Tree::new()))));
     let mut cache = cache.lock();
     loop {
-        let generation = devfs::global()?.generation();
+        let generation = (devfs::global()?.generation(), device::usb_generation());
         if cache.0 == generation {
             return Ok(cache.1.clone());
         }
         let next = build_tree()?;
-        if generation != devfs::global()?.generation() {
+        if generation != (devfs::global()?.generation(), device::usb_generation()) {
             continue;
         }
         *cache = (generation, Arc::new(next));
@@ -189,6 +208,9 @@ fn build_tree() -> Result<Tree> {
         "dev/char",
         "dev/block",
         "bus",
+        "bus/usb",
+        "bus/usb/devices",
+        "devices/virtual/usb",
         "fs",
         "fs/cgroup",
         "kernel",
@@ -201,6 +223,29 @@ fn build_tree() -> Result<Tree> {
         0,
         Data::Sequence,
     );
+    for interface in device::usb_interfaces() {
+        let name = usb_name(interface);
+        let path = format!("devices/virtual/usb/{name}");
+        directory(&mut tree, &path, interface.id);
+        insert(
+            &mut tree,
+            format!("{path}/subsystem"),
+            interface.id,
+            Data::Link(String::from("/sys/bus/usb")),
+        );
+        insert(
+            &mut tree,
+            format!("bus/usb/devices/{name}"),
+            interface.id,
+            Data::Link(format!("/sys/{path}")),
+        );
+        insert(
+            &mut tree,
+            format!("{path}/uevent"),
+            interface.id,
+            Data::Usb(interface),
+        );
+    }
     for device in devfs::global()?.devices() {
         let name = device
             .path
@@ -410,6 +455,8 @@ impl VnodeOps for SysNode {
         let entry = self.entry(&tree)?;
         let kind = entry.data.kind();
         Ok(VnodeAttr {
+            uid: 0,
+            gid: 0,
             key: vnode.key(),
             kind,
             size: 0,
@@ -417,7 +464,7 @@ impl VnodeOps for SysNode {
             mode: match entry.data {
                 Data::Directory => 0o555,
                 Data::Link(_) => 0o777,
-                Data::Uevent(_) | Data::InputParent(_) => 0o644,
+                Data::Uevent(_) | Data::InputParent(_) | Data::Usb(_) => 0o644,
                 _ => 0o444,
             },
             accessed_ns: 0,
@@ -429,7 +476,7 @@ impl VnodeOps for SysNode {
         let tree = tree()?;
         let entry = self.entry(&tree)?;
         if OpenFlags::from_bits_retain(flags).contains(OpenFlags::WRITE)
-            && !matches!(entry.data, Data::Uevent(_) | Data::InputParent(_))
+            && !matches!(entry.data, Data::Uevent(_) | Data::InputParent(_) | Data::Usb(_))
         {
             return Err(Error::ReadOnly);
         }
@@ -526,11 +573,7 @@ impl VnodeOps for SysNode {
             return Err(Error::InvalidArgument);
         }
         let tree = tree()?;
-        let (device, parent) = match &self.entry(&tree)?.data {
-            Data::Uevent(device) => (device, false),
-            Data::InputParent(device) => (device, true),
-            _ => return Err(Error::ReadOnly),
-        };
+        let entry = self.entry(&tree)?;
         let mut bytes = alloc::vec![0; source.len()];
         source
             .load(0, &mut bytes)
@@ -560,7 +603,12 @@ impl VnodeOps for SysNode {
         ) {
             return Err(Error::InvalidArgument);
         }
-        emit_full(action, device, parent, uuid);
+        match &entry.data {
+            Data::Uevent(device) => emit_full(action, device, false, uuid),
+            Data::InputParent(device) => emit_full(action, device, true, uuid),
+            Data::Usb(interface) => emit_usb(action, *interface, uuid),
+            _ => return Err(Error::ReadOnly),
+        }
         Ok(bytes.len())
     }
     fn readlink(&self, _vnode: &Vnode) -> Result<Box<[u8]>> {

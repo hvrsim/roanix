@@ -117,6 +117,14 @@ syscall_table:
     .quad syscall_sched_getaffinity
     .quad syscall_sched_setaffinity
     .quad syscall_module_control
+    .quad syscall_process_get_ids
+    .quad syscall_process_set_id
+    .quad syscall_process_set_res_ids
+    .quad syscall_process_getgroups
+    .quad syscall_process_setgroups
+    .quad syscall_file_fchown
+    .quad syscall_file_fchownat
+    .quad syscall_process_set_re_ids
 .size syscall_table, . - syscall_table
 
 .globl syscall_table_count
