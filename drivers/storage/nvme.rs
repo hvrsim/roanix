@@ -689,6 +689,9 @@ struct Controller {
     /// Probe-owned DMA buffer retained until admin discovery finishes.
     identify_buffer: Option<Dma>,
 
+    /// Identify Controller strings shared by all namespaces.
+    identity: raw::BlockIdentity,
+
     /// Leased data queues available to block requests.
     io: Vec<QueueLease<IoQueue>>,
 
@@ -772,6 +775,12 @@ impl Controller {
             maximum_io_queues,
             admin: QueueLease::new(admin)?,
             identify_buffer: None,
+            identity: raw::BlockIdentity {
+                serial: [0; 20],
+                model: [0; 40],
+                firmware_rev: [0; 8],
+                namespace_id: 0,
+            },
             io: Vec::new(),
             namespaces: Vec::new(),
             max_transfer: DATA_BYTES,
@@ -863,6 +872,15 @@ impl Controller {
         // SAFETY: Identify Controller completed successfully into all 4096
         // bytes of this coherent allocation.
         let controller_data = unsafe { slice::from_raw_parts(identify.as_ptr(), PAGE_SIZE) };
+        self.identity
+            .serial
+            .copy_from_slice(&controller_data[4..24]);
+        self.identity
+            .model
+            .copy_from_slice(&controller_data[24..64]);
+        self.identity
+            .firmware_rev
+            .copy_from_slice(&controller_data[64..72]);
         let namespace_count = le32(&controller_data[516..520]);
 
         let mdts = controller_data[77];
@@ -1045,9 +1063,13 @@ impl Controller {
             // immutable or synchronized. The box remains bound until every
             // successful registration has been withdrawn.
             let registration = unsafe {
-                BlockRegistration::register(
+                BlockRegistration::register_with_identity(
                     namespace_name(controller_id, namespace.nsid, &mut name_storage),
                     &operations,
+                    raw::BlockIdentity {
+                        namespace_id: namespace.nsid,
+                        ..self.identity
+                    },
                 )?
             };
             *namespace.block.lock_irqsave() = Some(registration);

@@ -172,7 +172,7 @@ crate::syscall_handler! {
             _ => return Err(Errno::Invalid),
         };
         let mut bytes = [0; 12];
-        for (field, id) in bytes.chunks_exact_mut(4).zip([ids.real, ids.effective, ids.saved]) {
+        for (field, id) in bytes.as_chunks_mut::<4>().0.iter_mut().zip([ids.real, ids.effective, ids.saved]) {
             field.copy_from_slice(&id.to_ne_bytes());
         }
         process.address_space().write_user(VirtAddr::new(output), &bytes).map_err(map_memory_error)?;

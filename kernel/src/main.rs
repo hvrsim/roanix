@@ -122,7 +122,17 @@ fn mount_boot_root() -> fs::Result<()> {
         return fs::prepare_runtime_root();
     }
 
-    info!(target: "boot", "mounting read-only ext4 root from {source}");
+    let read_only = sys::cmdline::get()
+        .split(u8::is_ascii_whitespace)
+        .rev()
+        .find_map(|arg| match arg {
+            b"ro" => Some(true),
+            b"rw" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false);
+    let access = if read_only { "read-only" } else { "read-write" };
+    info!(target: "boot", "mounting {access} ext4 root from {source}");
 
     let name = source.strip_prefix("/dev/").unwrap_or(source);
     let mut lookup = None;
@@ -138,14 +148,14 @@ fn mount_boot_root() -> fs::Result<()> {
 
     for _ in 0..9 {
         match find_root() {
-            Ok(device) => return fs::mount_block_device(device, source, b"/", "ext4"),
+            Ok(device) => return fs::mount_block_device(device, source, b"/", "ext4", read_only),
             Err(device::Error::NotFound) => sys::clock::sleep(Duration::from_secs(1)),
             Err(error) => return Err(error.into()),
         }
     }
 
     let device = find_root().map_err(fs::Error::from)?;
-    fs::mount_block_device(device, source, b"/", "ext4")
+    fs::mount_block_device(device, source, b"/", "ext4", read_only)
 }
 
 /// Decodes a canonical GPT GUID, reversing the fields stored little-endian.

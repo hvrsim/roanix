@@ -2,7 +2,7 @@
 
 name=mlibc-headers
 from_source=mlibc
-revision=22
+revision=25
 imagedeps="ninja-build meson build-essential"
 deps="linux-headers"
 

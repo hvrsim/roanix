@@ -1,4 +1,9 @@
 //! Filesystem-independent vnode and filesystem contracts.
+//!
+//! A filesystem must return the same active vnode for a given identity. The
+//! VFS uses that identity for name caching, mapping reuse, mount coverage, and
+//! watch notifications. Backend callbacks own filesystem-specific data and
+//! locking. The generic vnode invokes callbacks without holding its cache locks.
 
 use crate::sys::event::EventSource;
 
@@ -10,14 +15,14 @@ use alloc::{
 use core::{
     any::Any,
     fmt,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use bitflags::bitflags;
 
 use crate::{
     mem::{IoSink, IoSource, ObjectKind, VmObject},
-    sys::{clock, smp::IrqSpinLock, sync::Mutex},
+    sys::{clock, smp::IrqSpinLock},
 };
 
 use super::error::{Error, Result};
@@ -159,13 +164,16 @@ impl Permissions {
         }
     }
 
+    /// Applies metadata fields supplied by the caller and preserves omitted fields.
     pub(super) fn update(&mut self, attr: SetAttr) {
         if let Some(mode) = attr.mode {
             self.mode = mode & 0o7777;
         }
+
         if let Some(uid) = attr.uid {
             self.uid = uid;
         }
+
         if let Some(gid) = attr.gid {
             self.gid = gid;
         }
@@ -201,6 +209,7 @@ pub(super) struct Timestamps {
 pub(super) struct FileTimes(IrqSpinLock<Timestamps>);
 
 impl FileTimes {
+    /// Initializes access, modification, and change times to the current time.
     pub(super) fn new() -> Self {
         let now = Self::now();
         Self(IrqSpinLock::new(Timestamps {
@@ -210,18 +219,22 @@ impl FileTimes {
         }))
     }
 
+    /// Returns realtime in nanoseconds within the VFS timestamp range.
     pub(super) fn now() -> i64 {
         i64::try_from(clock::realtime_ns()).unwrap_or(i64::MAX)
     }
 
+    /// Reads the access, modification, and change timestamps.
     pub(super) fn snapshot(&self) -> Timestamps {
         *self.0.lock()
     }
 
+    /// Records a successful access using the realtime clock.
     pub(super) fn touch_accessed(&self) {
         self.0.lock().accessed_ns = Self::now();
     }
 
+    /// Records modification and metadata change at the same time.
     pub(super) fn touch_modified(&self) {
         let mut times = self.0.lock();
         let now = Self::now();
@@ -229,6 +242,7 @@ impl FileTimes {
         times.changed_ns = now;
     }
 
+    /// Applies metadata fields supplied by the caller and preserves omitted fields.
     pub(super) fn update(&self, attr: SetAttr) {
         if attr.mode.is_none()
             && attr.uid.is_none()
@@ -238,16 +252,20 @@ impl FileTimes {
         {
             return;
         }
+
         let mut times = self.0.lock();
+
         if let Some(accessed) = attr.accessed_ns {
             times.accessed_ns = accessed;
         }
+
         if let Some(modified) = attr.modified_ns {
             times.modified_ns = modified;
         }
         times.changed_ns = Self::now();
     }
 
+    /// Records a metadata change using the realtime clock.
     pub(super) fn touch_changed(&self) {
         self.0.lock().changed_ns = Self::now();
     }
@@ -354,7 +372,7 @@ pub trait FileSystem: Send + Sync {
 pub type FileSystemRef = Arc<dyn FileSystem>;
 
 /// Filesystem-specific operations behind a generic vnode.
-pub trait VnodeOps: Any + Send + Sync {
+pub(crate) trait VnodeOps: Any + Send + Sync {
     /// Supports checked downcasting by the owning filesystem.
     fn as_any(&self) -> &dyn Any;
 
@@ -432,8 +450,9 @@ pub trait VnodeOps: Any + Send + Sync {
         if vnode.kind() == VnodeKind::Directory {
             return Err(Error::IsDirectory);
         }
+
         // Default buffered reads use exactly the object installed in mmap.
-        // Device and stream providers override this method; regular files only
+        // Device and stream providers override this method. Regular files only
         // need to supply their pager through memory_object.
         vnode
             .memory_object()?
@@ -454,17 +473,20 @@ pub trait VnodeOps: Any + Send + Sync {
             .map_err(|_| Error::OutOfMemory)?;
         bytes.resize(size, 0);
         let mut offset = 0;
+
         while offset < size {
             let read = self.read_at(
                 vnode,
                 offset as u64,
                 &mut IoSink::kernel(&mut bytes[offset..]),
             )?;
+
             if read == 0 {
                 return Err(Error::Io);
             }
             offset += read;
         }
+
         Ok((attrs, bytes))
     }
 
@@ -513,14 +535,17 @@ pub trait VnodeOps: Any + Send + Sync {
     ) -> Result<PollEvents> {
         let flags = super::file::OpenFlags::from_bits_retain(flags);
         let mut supported = PollEvents::empty();
+
         if flags.contains(super::file::OpenFlags::READ)
             && matches!(vnode.kind(), VnodeKind::Regular | VnodeKind::Directory)
         {
             supported |= PollEvents::IN | PollEvents::RDNORM;
         }
+
         if flags.contains(super::file::OpenFlags::WRITE) && vnode.kind() == VnodeKind::Regular {
             supported |= PollEvents::OUT | PollEvents::WRNORM;
         }
+
         Ok(events & supported)
     }
 
@@ -552,9 +577,8 @@ pub trait VnodeOps: Any + Send + Sync {
 
     /// Returns the unified page-cache object used by both I/O and mappings.
     ///
-    /// Implementations must return an [`ObjectKind::Vnode`] object containing
-    /// the same bytes exposed through `read_at` and `write_at`. VFS retains the
-    /// first successful result for the active vnode.
+    /// Implementations must return the same [`ObjectKind::Vnode`] object for
+    /// the active vnode. It exposes the bytes used by `read_at` and `write_at`.
     fn memory_object(&self, _vnode: &Vnode) -> Result<Arc<VmObject>> {
         Err(Error::Unsupported)
     }
@@ -567,14 +591,7 @@ pub trait VnodeOps: Any + Send + Sync {
         offset: u64,
         length: u64,
     ) -> Result<(Arc<VmObject>, u64)> {
-        let size = self.getattr(vnode)?.size;
-        let size = size
-            .checked_add(crate::mem::PAGE_SIZE - 1)
-            .ok_or(Error::InvalidArgument)?
-            & !(crate::mem::PAGE_SIZE - 1);
-        if offset.checked_add(length).is_none_or(|end| end > size) {
-            return Err(Error::InvalidArgument);
-        }
+        offset.checked_add(length).ok_or(Error::InvalidArgument)?;
         Ok((vnode.memory_object()?, offset))
     }
 
@@ -583,9 +600,9 @@ pub trait VnodeOps: Any + Send + Sync {
         Err(Error::InvalidArgument)
     }
 
-    /// Resolves a kernel-owned file link without converting its anchor
-    /// into text. Ordinary symbolic links use `readlink` instead.
-    fn file_link(&self, _vnode: &Vnode) -> Result<Option<super::file::FileRef>> {
+    /// Resolves a kernel-owned link directly to a retained path anchor.
+    /// Ordinary symbolic links return `None` and are read as bytes.
+    fn path_link(&self, _vnode: &Vnode) -> Result<Option<super::vfs::PathAnchor>> {
         Ok(None)
     }
 
@@ -618,15 +635,13 @@ pub trait VnodeOps: Any + Send + Sync {
     }
 }
 
+/// Shared vnode identity, backend callbacks, and VFS-owned cache state.
 struct VnodeInner {
     key: VnodeKey,
     kind: VnodeKind,
     operations: Box<dyn VnodeOps>,
-    /// One VFS-owned cache identity for the active vnode. Provider callbacks
-    /// run outside this lock so they may safely enter kernel memory services.
-    memory_object: Mutex<Option<Arc<VmObject>>>,
     names: super::namecache::Sequence,
-    covered: AtomicBool,
+    covers: AtomicU64,
 }
 
 /// Filesystem-independent handle to one active node.
@@ -646,9 +661,8 @@ impl Vnode {
                 key,
                 kind,
                 operations,
-                memory_object: Mutex::new(None),
                 names: super::namecache::Sequence::new(),
-                covered: AtomicBool::new(false),
+                covers: AtomicU64::new(0),
             }),
         }
     }
@@ -663,16 +677,24 @@ impl Vnode {
         self.inner.kind
     }
 
-    /// Mount-table hint for the active vnode; namespace writers publish it
+    /// Mount-table hint for the active vnode. Namespace writers publish it
     /// under their lock. False avoids touching the global table during walks.
     pub(super) fn is_covered(&self) -> bool {
-        self.inner.covered.load(Ordering::Acquire)
+        self.inner.covers.load(Ordering::Acquire) != 0
     }
 
-    pub(super) fn set_covered(&self, covered: bool) {
-        self.inner.covered.store(covered, Ordering::Release);
+    /// Publishes another mount over the vnode with the namespace table locked.
+    pub(super) fn add_cover(&self) {
+        self.inner.covers.fetch_add(1, Ordering::Release);
     }
 
+    /// Withdraws one covering mount with the namespace table locked.
+    pub(super) fn remove_cover(&self) {
+        let previous = self.inner.covers.fetch_sub(1, Ordering::Release);
+        debug_assert!(previous != 0);
+    }
+
+    /// Adds the directory bit for inode-specific notifications.
     fn inotify_mask(&self, mask: u32) -> u32 {
         mask | if self.kind() == VnodeKind::Directory {
             crate::proc::inotify::IN_ISDIR
@@ -693,6 +715,7 @@ impl Vnode {
         self.inner.operations.getattr(self)
     }
 
+    /// Asks the backend for the initial offset of an accepted open.
     pub(crate) fn initial_offset(&self, file_context: usize, flags: u32) -> Result<u64> {
         self.inner
             .operations
@@ -708,6 +731,7 @@ impl Vnode {
             0,
             None,
         );
+
         Ok(())
     }
 
@@ -716,13 +740,16 @@ impl Vnode {
         if self.kind() != VnodeKind::Directory {
             return Err(Error::NotDirectory);
         }
+
         if name == b"." {
             return Ok(self.clone());
         }
+
         if name == b".." {
             return self.parent();
         }
         super::path::validate_leaf_name(name)?;
+
         if !self.inner.operations.cache_names() {
             return self.inner.operations.lookup(self, name);
         }
@@ -761,6 +788,7 @@ impl Vnode {
                 0
             };
         crate::proc::inotify::notify(self.key(), mask, 0, Some(name));
+
         Ok(child)
     }
 
@@ -771,6 +799,7 @@ impl Vnode {
         drop(mutation);
         crate::proc::inotify::notify(self.key(), crate::proc::inotify::IN_CREATE, 0, Some(name));
         crate::proc::inotify::notify(target.key(), crate::proc::inotify::IN_ATTRIB, 0, None);
+
         Ok(())
     }
 
@@ -787,6 +816,7 @@ impl Vnode {
         let Some(target) = target else {
             return Ok(());
         };
+
         let directory_flag = if target.kind() == VnodeKind::Directory {
             crate::proc::inotify::IN_ISDIR
         } else {
@@ -798,12 +828,8 @@ impl Vnode {
             0,
             Some(name),
         );
-        crate::proc::inotify::notify(
-            target.key(),
-            crate::proc::inotify::IN_DELETE_SELF | directory_flag,
-            0,
-            None,
-        );
+        target.notify_unlinked(directory_flag);
+
         Ok(())
     }
 
@@ -830,6 +856,11 @@ impl Vnode {
         let Some(source) = source else {
             return Ok(());
         };
+
+        if replaced.as_ref() == Some(&source) {
+            return Ok(());
+        }
+
         let cookie = crate::proc::inotify::next_cookie();
         let directory_flag = if source.kind() == VnodeKind::Directory {
             crate::proc::inotify::IN_ISDIR
@@ -854,24 +885,28 @@ impl Vnode {
             cookie,
             None,
         );
-        if let Some(replaced) = replaced.filter(|replaced| replaced.key() != source.key()) {
-            crate::proc::inotify::notify(
-                replaced.key(),
-                crate::proc::inotify::IN_DELETE_SELF
-                    | if replaced.kind() == VnodeKind::Directory {
-                        crate::proc::inotify::IN_ISDIR
-                    } else {
-                        0
-                    },
-                0,
-                None,
-            );
+
+        if let Some(replaced) = replaced {
+            replaced.notify_unlinked(replaced.inotify_mask(0));
         }
+
         Ok(())
     }
 
+    /// Signals a link-count change or the removal of the last pathname.
+    fn notify_unlinked(&self, directory_flag: u32) {
+        let mask = if self.getattr().is_ok_and(|attrs| attrs.links != 0) {
+            crate::proc::inotify::IN_ATTRIB
+        } else {
+            crate::proc::inotify::IN_DELETE_SELF
+        };
+        crate::proc::inotify::notify(self.key(), mask | directory_flag, 0, None);
+    }
+
+    /// Reads executable bytes and records successful data access.
     pub(crate) fn read_executable(&self) -> Result<(VnodeAttr, Vec<u8>)> {
         let snapshot = self.inner.operations.read_executable(self)?;
+
         if !snapshot.1.is_empty() {
             crate::proc::inotify::notify(
                 self.key(),
@@ -880,9 +915,11 @@ impl Vnode {
                 None,
             );
         }
+
         Ok(snapshot)
     }
 
+    /// Retains backend state for a shared writable mapping.
     pub(crate) fn begin_shared_write(&self) -> Result<Option<Arc<()>>> {
         self.inner.operations.begin_shared_write()
     }
@@ -890,6 +927,7 @@ impl Vnode {
     /// Reads bytes at an explicit offset.
     pub fn read_at(&self, offset: u64, sink: &mut IoSink<'_>) -> Result<usize> {
         let read = self.inner.operations.read_at(self, offset, sink)?;
+
         if read != 0 {
             crate::proc::inotify::notify(
                 self.key(),
@@ -898,9 +936,11 @@ impl Vnode {
                 None,
             );
         }
+
         Ok(read)
     }
 
+    /// Reads with an open context and notifies inode watchers after a nonempty transfer.
     pub(crate) fn read_at_with_flags(
         &self,
         file_context: usize,
@@ -920,12 +960,14 @@ impl Vnode {
                 None,
             );
         }
+
         Ok(read)
     }
 
     /// Writes bytes at an explicit offset.
     pub fn write_at(&self, offset: u64, source: &IoSource<'_>) -> Result<usize> {
         let written = self.inner.operations.write_at(self, offset, source)?;
+
         if written != 0 {
             crate::proc::inotify::notify(
                 self.key(),
@@ -934,9 +976,11 @@ impl Vnode {
                 None,
             );
         }
+
         Ok(written)
     }
 
+    /// Writes with an open context and notifies inode watchers after a nonempty transfer.
     pub(crate) fn write_at_with_flags(
         &self,
         file_context: usize,
@@ -956,9 +1000,11 @@ impl Vnode {
                 None,
             );
         }
+
         Ok(written)
     }
 
+    /// Queries readiness using the open context, cursor, and status flags.
     pub(crate) fn poll_with_flags(
         &self,
         file_context: usize,
@@ -971,6 +1017,7 @@ impl Vnode {
             .poll(self, file_context, offset, events, flags)
     }
 
+    /// Collects backend wake sources for the open context.
     pub(crate) fn poll_events<'a>(
         &'a self,
         file_context: usize,
@@ -982,6 +1029,7 @@ impl Vnode {
             .poll_events(self, file_context, events, output)
     }
 
+    /// Returns the terminal state exposed by the backend, when available.
     pub(crate) fn terminal_state(&self) -> Option<TerminalState> {
         self.inner.operations.terminal_state(self)
     }
@@ -989,6 +1037,7 @@ impl Vnode {
     /// Atomically appends bytes.
     pub fn append(&self, source: &IoSource<'_>) -> Result<(usize, u64)> {
         let result = self.inner.operations.append(self, source)?;
+
         if result.0 != 0 {
             crate::proc::inotify::notify(
                 self.key(),
@@ -997,6 +1046,7 @@ impl Vnode {
                 None,
             );
         }
+
         Ok(result)
     }
 
@@ -1009,27 +1059,18 @@ impl Vnode {
             0,
             None,
         );
+
         Ok(())
     }
 
     /// Returns this vnode's unified page-cache object.
-    pub fn memory_object(&self) -> Result<Arc<VmObject>> {
-        if let Some(object) = self.inner.memory_object.lock().as_ref() {
-            return Ok(object.clone());
-        }
-
+    fn memory_object(&self) -> Result<Arc<VmObject>> {
         let object = self.inner.operations.memory_object(self)?;
+
         if object.kind() != ObjectKind::Vnode {
             return Err(Error::Io);
         }
 
-        // Concurrent first lookups may both enter the provider. Only one
-        // object becomes authoritative; the loser is dropped before return.
-        let mut cached = self.inner.memory_object.lock();
-        if let Some(object) = cached.as_ref() {
-            return Ok(object.clone());
-        }
-        *cached = Some(object.clone());
         Ok(object)
     }
 
@@ -1045,9 +1086,9 @@ impl Vnode {
             .mapping_object(self, file_context, offset, length)
     }
 
-    /// Follows a kernel-owned descriptor link while retaining its open description.
-    pub(super) fn file_link(&self) -> Result<Option<super::file::FileRef>> {
-        self.inner.operations.file_link(self)
+    /// Returns a kernel-owned link's anchor without acquiring another open description.
+    pub(super) fn path_link(&self) -> Result<Option<super::vfs::PathAnchor>> {
+        self.inner.operations.path_link(self)
     }
 
     /// Reads a symbolic-link target.
@@ -1059,6 +1100,7 @@ impl Vnode {
             0,
             None,
         );
+
         Ok(target)
     }
 
@@ -1071,6 +1113,7 @@ impl Vnode {
             0,
             None,
         );
+
         Ok(entries)
     }
 
@@ -1093,6 +1136,7 @@ impl Vnode {
             .ioctl(self, file_context, context, request, value, argument)
     }
 
+    /// Calls the backend to acquire an open context.
     pub(crate) fn open(&self, flags: u32) -> Result<usize> {
         let context = self.inner.operations.open(self, flags)?;
         crate::proc::inotify::notify(
@@ -1101,9 +1145,11 @@ impl Vnode {
             0,
             None,
         );
+
         Ok(context)
     }
 
+    /// Releases a backend open context after its final reference closes.
     pub(crate) fn close(&self, file_context: usize, flags: u32) {
         self.inner.operations.close(self, file_context, flags);
         let mask = if flags & super::file::OpenFlags::WRITE.bits() != 0 {
@@ -1121,6 +1167,7 @@ impl Vnode {
 }
 
 impl fmt::Debug for Vnode {
+    /// Formats the stable identity and kind without invoking backend operations.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Vnode")
             .field("key", &self.key())
@@ -1130,6 +1177,7 @@ impl fmt::Debug for Vnode {
 }
 
 impl PartialEq for Vnode {
+    /// Compares vnode identities without calling either filesystem.
     fn eq(&self, other: &Self) -> bool {
         self.key() == other.key()
     }
@@ -1141,10 +1189,12 @@ impl Eq for Vnode {}
 pub(super) struct VnodeCache(super::cache::IdentityCache<VnodeInner>);
 
 impl VnodeCache {
+    /// Creates an empty weak identity index for active vnodes.
     pub const fn new() -> Self {
         Self(super::cache::IdentityCache::new())
     }
 
+    /// Reuses the active vnode for an identity or builds a candidate outside the cache lock.
     pub fn get_or_create(&self, key: u64, create: impl FnOnce() -> Result<Vnode>) -> Result<Vnode> {
         self.0
             .get_or_create(key, || Ok(create()?.inner))

@@ -93,6 +93,15 @@ impl PipeEnd {
 
     /// Reads bytes, blocking until data or writer closure is observable.
     pub(crate) fn read(&self, sink: &mut IoSink<'_>) -> Result<usize, PipeError> {
+        self.read_with_mode(sink, None)
+    }
+
+    /// Reads through an open endpoint using a caller-supplied mode when present.
+    pub(crate) fn read_with_mode(
+        &self,
+        sink: &mut IoSink<'_>,
+        nonblocking: Option<bool>,
+    ) -> Result<usize, PipeError> {
         if self.direction == Direction::Write {
             return Err(PipeError::BadDescriptor);
         }
@@ -124,7 +133,7 @@ impl PipeEnd {
             if state.writers == 0 {
                 return Ok(0);
             }
-            if self.nonblocking.load(Ordering::Acquire) {
+            if nonblocking.unwrap_or_else(|| self.is_nonblocking()) {
                 return Err(PipeError::TryAgain);
             }
             self.pipe.readable.reset();
@@ -136,6 +145,15 @@ impl PipeEnd {
 
     /// Writes bytes, blocking only while the pipe buffer is full.
     pub(crate) fn write(&self, source: &IoSource<'_>) -> Result<usize, PipeError> {
+        self.write_with_mode(source, None)
+    }
+
+    /// Writes through an open endpoint using a caller-supplied mode when present.
+    pub(crate) fn write_with_mode(
+        &self,
+        source: &IoSource<'_>,
+        nonblocking: Option<bool>,
+    ) -> Result<usize, PipeError> {
         if self.direction == Direction::Read {
             return Err(PipeError::BadDescriptor);
         }
@@ -173,7 +191,7 @@ impl PipeEnd {
                 self.pipe.readable.signal();
                 return Ok(copied);
             }
-            if self.nonblocking.load(Ordering::Acquire) {
+            if nonblocking.unwrap_or_else(|| self.is_nonblocking()) {
                 return Err(PipeError::TryAgain);
             }
             self.pipe.writable.reset();

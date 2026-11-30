@@ -33,6 +33,8 @@ pub enum Error {
     Pmap,
     /// The file backing a demand-loaded page could not be read.
     Io,
+    /// The faulting page lies wholly beyond the mapped file's end.
+    FileEof,
 }
 
 impl fmt::Display for Error {
@@ -47,6 +49,7 @@ impl fmt::Display for Error {
             Self::SwapUnavailable => "no swap tier accepted the page",
             Self::CorruptSwap => "corrupt swapped page",
             Self::Io => "file page I/O failed",
+            Self::FileEof => "mapped page beyond end of file",
             Self::Pmap => "architecture page-table operation failed",
         })
     }

@@ -138,7 +138,7 @@ class Build:
         return output if driver else self.modules
 
     def prepare_machine_id(self):
-        """Retain one identity for this architecture's read-only system images."""
+        """Retain one identity for this architecture's system images."""
         self.machine_id.parent.mkdir(parents=True, exist_ok=True)
         if not self.machine_id.exists():
             # Publish a complete file without replacing an identity created by

@@ -1,13 +1,17 @@
 //! Filesystem syscall implementations.
+//!
+//! These entry points translate fixed-width userspace records to VFS operations.
+//! Pathnames retain their original bytes. Directory-relative operations pin the
+//! directory description and copy path or transfer metadata before using it.
+//! Shared directory offsets advance only after the result is delivered.
 
 use alloc::vec::Vec;
 use core::{mem::size_of, time::Duration};
 
 use crate::{
-    fs::vnode::FileTimes,
     fs::{
         self, IoctlContext, OpenFlags, PathAnchor, PollEvents, SeekFrom, Vnode, VnodeAttr,
-        VnodeKind,
+        VnodeKind, vnode::FileTimes,
     },
     mem::{IoSink, IoSource, IoVector, VirtAddr},
     proc::{
@@ -23,6 +27,8 @@ use crate::{
         read_user_path,
     },
 };
+
+use super::advisory::{F_GETLK, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_SETLK, F_SETLKW};
 
 const MAX_IO_SIZE: usize = 16 * 1024 * 1024;
 const MAX_IOV: usize = 1024;
@@ -106,6 +112,7 @@ impl UserStat {
     }
 }
 
+/// One decoded userspace poll request and its output readiness bits.
 #[derive(Clone, Copy)]
 struct UserPollFd {
     fd: i32,
@@ -113,6 +120,7 @@ struct UserPollFd {
     revents: i16,
 }
 
+/// Resolved syscall input carrying a VFS anchor or an anonymous descriptor identity.
 enum AtPath {
     Vfs { base: PathAnchor, path: Vec<u8> },
     Pipe,
@@ -120,6 +128,7 @@ enum AtPath {
     Socket(usize),
 }
 
+/// Controls which descriptors may replace an empty pathname.
 #[derive(Clone, Copy)]
 enum EmptyPath {
     Reject,
@@ -128,13 +137,7 @@ enum EmptyPath {
 }
 
 crate::syscall_handler! {
-    syscall_file_open(_frame, path: u64 = 0, flags: u64 = 1, mode: u64 = 2) {
-        let process = current_process()?;
-        file_open_at(&process, AT_FDCWD, path, flags, mode)
-    }
-}
-
-crate::syscall_handler! {
+    /// Opens a path relative to a directory descriptor or the namespace root.
     syscall_file_openat(
         _frame,
         dirfd: i32 = 0,
@@ -148,6 +151,7 @@ crate::syscall_handler! {
 }
 
 crate::syscall_handler! {
+    /// Removes a descriptor and releases its reference to the open description.
     syscall_file_close(_frame, fd: i32 = 0) {
         if current_process()?.close_descriptor(fd) {
             Ok(0)
@@ -158,14 +162,42 @@ crate::syscall_handler! {
 }
 
 crate::syscall_handler! {
+    /// Changes the length of an open regular file without moving its offset.
+    syscall_file_ftruncate(_frame, fd: i32 = 0, length: i64 = 1) {
+        let length = u64::try_from(length).map_err(|_| Errno::Invalid)?;
+        let process = current_process()?;
+        let Descriptor::File(file) = process.descriptor(fd).ok_or(Errno::BadFileDescriptor)? else {
+            return Err(Errno::Invalid);
+        };
+
+        if file.is_path() {
+            return Err(Errno::BadFileDescriptor);
+        }
+
+        if !file.flags().contains(OpenFlags::WRITE) || file.vnode().kind() != VnodeKind::Regular {
+            return Err(Errno::Invalid);
+        }
+
+        file.vnode().truncate(length).map_err(map_fs_error)?;
+
+        Ok(0)
+    }
+}
+
+crate::syscall_handler! {
+    /// Reads up to the transfer limit into userspace.
     syscall_file_read(_frame, fd: i32 = 0, buffer: u64 = 1, size: u64 = 2) {
         let process = current_process()?;
         let descriptor = process.descriptor(fd).ok_or(Errno::BadFileDescriptor)?;
+
         if matches!(&descriptor, Descriptor::File(file) if file.is_path()) {
             return Err(Errno::BadFileDescriptor);
         }
-        let size = clamped_io_size(size)?;
+
+        let size = clamped_io_size(size);
+
         if size == 0 {
+            validate_empty_io(&descriptor, false)?;
             return Ok(0);
         }
         check_terminal_job_control(&process, &descriptor, false)?;
@@ -173,19 +205,25 @@ crate::syscall_handler! {
         let mut sink = IoSink::user(&address_space, VirtAddr::new(buffer), size)
             .map_err(map_memory_error)?;
         let read = descriptor_read(&descriptor, &mut sink)?;
+
         Ok(read as u64)
     }
 }
 
 crate::syscall_handler! {
+    /// Writes up to the transfer limit from userspace.
     syscall_file_write(_frame, fd: i32 = 0, buffer: u64 = 1, size: u64 = 2) {
         let process = current_process()?;
         let descriptor = process.descriptor(fd).ok_or(Errno::BadFileDescriptor)?;
+
         if matches!(&descriptor, Descriptor::File(file) if file.is_path()) {
             return Err(Errno::BadFileDescriptor);
         }
-        let size = clamped_io_size(size)?;
+
+        let size = clamped_io_size(size);
+
         if size == 0 {
+            validate_empty_io(&descriptor, true)?;
             return Ok(0);
         }
         check_terminal_job_control(&process, &descriptor, true)?;
@@ -193,30 +231,39 @@ crate::syscall_handler! {
         let source = IoSource::user(&address_space, VirtAddr::new(buffer), size)
             .map_err(map_memory_error)?;
         let written = descriptor_write(&descriptor, &source)?;
+
         Ok(written as u64)
     }
 }
 
 crate::syscall_handler! {
+    /// Validates an iovec array and writes through a single logical source.
     syscall_file_writev(_frame, fd: i32 = 0, vectors: u64 = 1, count: i32 = 2) {
         let count = usize::try_from(count).map_err(|_| Errno::Invalid)?;
+
         if count > MAX_IOV {
             return Err(Errno::Invalid);
         }
+
         let process = current_process()?;
         let descriptor = process.descriptor(fd).ok_or(Errno::BadFileDescriptor)?;
+
         if matches!(&descriptor, Descriptor::File(file) if file.is_path()) {
             return Err(Errno::BadFileDescriptor);
         }
+
         if count == 0 {
+            validate_empty_io(&descriptor, true)?;
             return Ok(0);
         }
+
         let space = process.address_space();
         let metadata = IoSource::user(&space, VirtAddr::new(vectors), count * 16)
             .map_err(map_memory_error)?;
         let mut segments = Vec::new();
         segments.try_reserve_exact(count).map_err(|_| Errno::OutOfMemory)?;
         let mut total = 0usize;
+
         for index in 0..count {
             let mut record = [0u8; 16];
             metadata.load(index * 16, &mut record).map_err(map_memory_error)?;
@@ -228,23 +275,28 @@ crate::syscall_handler! {
                 segments.push(IoVector { address: VirtAddr::new(address), end: total });
             }
         }
+
         if total == 0 {
+            validate_empty_io(&descriptor, true)?;
             return Ok(0);
         }
         check_terminal_job_control(&process, &descriptor, true)?;
         let source = IoSource::vectored(&space, &segments).map_err(map_memory_error)?;
         let bounded = source.slice(0, total.min(MAX_IO_SIZE)).map_err(map_memory_error)?;
+
         Ok(descriptor_write(&descriptor, &bounded)? as u64)
     }
 }
 
 crate::syscall_handler! {
+    /// Moves a file cursor using the userspace seek origin.
     syscall_file_seek(_frame, fd: i32 = 0, offset: i64 = 1, whence: u64 = 2) {
         let process = current_process()?;
         let descriptor = process.descriptor(fd).ok_or(Errno::BadFileDescriptor)?;
         let Descriptor::File(file) = descriptor else {
             return Err(Errno::IllegalSeek);
         };
+
         let from = match whence {
             SEEK_SET if offset >= 0 => SeekFrom::Start(offset as u64),
             SEEK_SET => return Err(Errno::Invalid),
@@ -257,26 +309,33 @@ crate::syscall_handler! {
 }
 
 crate::syscall_handler! {
+    /// Validates the ABI data and invokes an open device context.
     syscall_file_ioctl(_frame, fd: i32 = 0, request: u64 = 1, argument: u64 = 2) {
         let process = current_process()?;
         let descriptor = process.descriptor(fd).ok_or(Errno::BadFileDescriptor)?;
         let Descriptor::File(file) = descriptor else {
             return Err(Errno::NotTty);
         };
+
         if file.is_path() {
             return Err(Errno::BadFileDescriptor);
         }
+
         let spec = crate::device::tty::ioctl_spec(request);
+
         if spec.size > MAX_IOCTL_SIZE {
             return Err(Errno::Invalid);
         }
+
         let mut bytes = zeroed_bytes(spec.size)?;
+
         if spec.input && spec.size != 0 {
             process
                 .address_space()
                 .read_user(VirtAddr::new(argument), &mut bytes)
                 .map_err(map_memory_error)?;
         }
+
         if request == crate::device::tty::TIOCSPGRP {
             let group =
                 i32::from_ne_bytes(bytes.as_slice().try_into().map_err(|_| Errno::Invalid)?);
@@ -284,6 +343,7 @@ crate::syscall_handler! {
                 return Err(Errno::Permission);
             }
         }
+
         if request == crate::device::tty::TIOCSCTTY
             && process
                 .controlling_tty_key()
@@ -291,6 +351,7 @@ crate::syscall_handler! {
         {
             return Err(Errno::Access);
         }
+
         let result = file
             .ioctl(ioctl_context(&process)?, request, argument, &mut bytes)
             .map_err(|error| match error {
@@ -309,21 +370,25 @@ crate::syscall_handler! {
             crate::device::tty::TIOCNOTTY => process.clear_controlling_tty(file.vnode().key()),
             _ => {}
         }
+
         if spec.output && spec.size != 0 {
             process
                 .address_space()
                 .write_user(VirtAddr::new(argument), &bytes)
                 .map_err(map_memory_error)?;
         }
+
         Ok(result)
     }
 }
 
 crate::syscall_handler! {
+    /// Duplicates a descriptor into a free slot at or above the requested minimum.
     syscall_file_dup(_frame, fd: i32 = 0, minimum: u64 = 1, flags: u64 = 2) {
         if flags & !O_CLOEXEC != 0 {
             return Err(Errno::Invalid);
         }
+
         let minimum = usize::try_from(minimum).map_err(|_| Errno::Invalid)?;
         current_process()?
             .duplicate_descriptor(fd, minimum, flags & O_CLOEXEC != 0)
@@ -333,6 +398,7 @@ crate::syscall_handler! {
 }
 
 crate::syscall_handler! {
+    /// Installs a duplicate into the requested descriptor slot.
     syscall_file_dup2(_frame, old_fd: i32 = 0, new_fd: i32 = 1, flags: u64 = 2) {
         if flags & !O_CLOEXEC != 0 || (old_fd == new_fd && flags != 0) {
             return Err(Errno::Invalid);
@@ -345,37 +411,48 @@ crate::syscall_handler! {
 }
 
 crate::syscall_handler! {
+    /// Changes the file-creation mode mask and returns its previous value.
     syscall_file_umask(_frame, mask: u64 = 0) {
         let process = current_process()?;
+
         Ok(u64::from(process.set_umask(mask as u16)))
     }
 }
 
 crate::syscall_handler! {
+    /// Detaches a mount, following a final symbolic link if present.
     syscall_file_umount(_frame, path: u64 = 0) {
         let process = current_process()?;
+
         if !process.credentials().is_root() {
             return Err(Errno::Permission);
         }
+
         let path = read_user_path(&process, path)?;
         fs::unmount(&path, true).map_err(map_fs_error)?;
+
         Ok(0)
     }
 }
 
 crate::syscall_handler! {
+    /// Detaches a mount without following a final symbolic link.
     syscall_file_umount_nofollow(_frame, path: u64 = 0) {
         let process = current_process()?;
+
         if !process.credentials().is_root() {
             return Err(Errno::Permission);
         }
+
         let path = read_user_path(&process, path)?;
         fs::unmount(&path, false).map_err(map_fs_error)?;
+
         Ok(0)
     }
 }
 
 crate::syscall_handler! {
+    /// Serializes filesystem statistics for a path or descriptor.
     syscall_file_statfs(_frame, dirfd: i32 = 0, path: u64 = 1, output: u64 = 2) {
         let process = current_process()?;
         let anchor = if path == 0 {
@@ -391,32 +468,48 @@ crate::syscall_handler! {
             };
             fs::resolve_at(&process.credentials(), &base, &path, true).map_err(map_fs_error)?
         };
+
         let filesystem = anchor.filesystem();
         let stats = filesystem.statfs();
+
         if stats.block_size == 0 {
             return Err(Errno::NotSupported);
         }
+
         let blocks = stats.total_bytes / stats.block_size;
         let free = blocks.saturating_sub(stats.used_bytes.div_ceil(stats.block_size));
+
         // Native, fixed-width ABI. No libc structure layout or padding crosses
         // the kernel boundary. Unprivileged users have no separate block quota.
         let record = [
-            stats.filesystem_type, stats.block_size, blocks, free, free,
-            stats.total_nodes, stats.total_nodes.saturating_sub(stats.used_nodes),
-            filesystem.id().get(), fs::path::MAX_NAME_LEN as u64,
+            stats.filesystem_type,
+            stats.block_size,
+            blocks,
+            free,
+            free,
+            stats.total_nodes,
+            stats.total_nodes.saturating_sub(stats.used_nodes),
+            filesystem.id().get(),
+            fs::path::MAX_NAME_LEN as u64,
             u64::from(filesystem.read_only()),
         ];
         let mut bytes = [0u8; 80];
+
         for (word, value) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(record) {
             word.copy_from_slice(&value.to_ne_bytes());
         }
-        process.address_space().write_user(VirtAddr::new(output), &bytes)
+
+        process
+            .address_space()
+            .write_user(VirtAddr::new(output), &bytes)
             .map_err(map_memory_error)?;
+
         Ok(0)
     }
 }
 
 crate::syscall_handler! {
+    /// Validates the caller and attaches a supported filesystem.
     syscall_file_mount(
         _frame,
         source: u64 = 0,
@@ -425,63 +518,108 @@ crate::syscall_handler! {
         flags: u64 = 3,
     ) {
         let process = current_process()?;
+
         if !process.credentials().is_root() {
             return Err(Errno::Permission);
         }
+
         let source = read_user_path(&process, source)?;
         let target = read_user_path(&process, target)?;
         let filesystem = read_user_path(&process, filesystem)?;
-        let source = core::str::from_utf8(&source).map_err(|_| Errno::Invalid)?;
-        let filesystem = core::str::from_utf8(&filesystem).map_err(|_| Errno::Invalid)?;
-        if target == b"/" && process.pid() != 1 {
-            return Err(Errno::Permission);
-        }
-        if filesystem == "proc" {
-            // This read-only view contains no device nodes, set-ID executables,
-            // or executable file data. These restrictions are intrinsic to it.
-            if flags & !0xf != 0 { return Err(Errno::Invalid); }
-            let filesystem: fs::FileSystemRef = fs::procfs::Procfs::new().map_err(map_fs_error)?;
-            fs::vfs::mount_with_source(&target, filesystem, source.as_bytes()).map_err(map_fs_error)?;
-        } else if filesystem == "sysfs" {
-            if flags & !0xe != 0 { return Err(Errno::Invalid); }
-            let filesystem: fs::FileSystemRef = fs::sysfs::Sysfs::new().map_err(map_fs_error)?;
-            fs::vfs::mount_with_source(&target, filesystem, source.as_bytes()).map_err(map_fs_error)?;
-        } else if filesystem == "cgroup2" {
-            // The hierarchy is writable; device nodes and executable data do
-            // not exist in it. Unsupported mount policies remain errors.
-            if flags & !0xe != 0 { return Err(Errno::Invalid); }
-            let filesystem: fs::FileSystemRef = fs::cgroupfs::Cgroupfs::global().map_err(map_fs_error)?;
-            fs::vfs::mount_with_source(&target, filesystem, source.as_bytes()).map_err(map_fs_error)?;
-        } else {
-            // Disk backends currently support read-only mounts only.
-            if flags & !1 != 0 { return Err(Errno::Invalid); }
-            fs::mount_block(source, &target, filesystem).map_err(map_fs_error)?;
-        }
-        if target == b"/" {
-            process.reset_cwd().map_err(map_process_error)?;
-        }
+
+        mount_from_syscall(&process, &source, &target, &filesystem, flags).inspect_err(|error| {
+            log::warn!(
+                target: "mount",
+                "mount failed: type=\"{}\" flags={flags:#x} error={error:?} (errno {}) source=\"{}\" target=\"{}\"",
+                filesystem.escape_ascii(),
+                *error as i64,
+                source.escape_ascii(),
+                target.escape_ascii(),
+            );
+        })?;
+
         Ok(0)
     }
 }
 
+/// Applies the mount policy for a privileged request with copied arguments.
+fn mount_from_syscall(
+    process: &Process,
+    source: &[u8],
+    target: &[u8],
+    filesystem: &[u8],
+    flags: u64,
+) -> Result<()> {
+    let source = core::str::from_utf8(source).map_err(|_| Errno::Invalid)?;
+    let filesystem = core::str::from_utf8(filesystem).map_err(|_| Errno::Invalid)?;
+
+    if target == b"/" && process.pid() != 1 {
+        return Err(Errno::Permission);
+    }
+
+    match filesystem {
+        "proc" => {
+            // The proc view is intrinsically read-only, nodev, nosuid, and noexec.
+            if flags & !0xf != 0 {
+                return Err(Errno::Invalid);
+            }
+
+            let filesystem: fs::FileSystemRef = fs::procfs::Procfs::new().map_err(map_fs_error)?;
+            fs::vfs::mount_with_source(target, filesystem, Some(source.as_bytes()))
+                .map_err(map_fs_error)?;
+        }
+        "sysfs" | "cgroup2" => {
+            if flags & !0xe != 0 {
+                return Err(Errno::Invalid);
+            }
+
+            let filesystem: fs::FileSystemRef = if filesystem == "sysfs" {
+                fs::sysfs::Sysfs::new().map_err(map_fs_error)?
+            } else {
+                fs::cgroupfs::Cgroupfs::global().map_err(map_fs_error)?
+            };
+            fs::vfs::mount_with_source(target, filesystem, Some(source.as_bytes()))
+                .map_err(map_fs_error)?;
+        }
+        _ => {
+            if flags & !1 != 0 {
+                return Err(Errno::Invalid);
+            }
+
+            fs::mount_block(source, target, filesystem, flags & 1 != 0).map_err(map_fs_error)?;
+        }
+    }
+
+    if target == b"/" {
+        process.reset_cwd().map_err(map_process_error)?;
+    }
+
+    Ok(())
+}
+
 crate::syscall_handler! {
+    /// Resolves and retains the process working directory.
     syscall_file_chdir(_frame, path: u64 = 0) {
         let process = current_process()?;
         let path = read_user_path(&process, path)?;
         process.set_cwd(&path).map_err(map_process_error)?;
+
         Ok(0)
     }
 }
 
 crate::syscall_handler! {
+    /// Copies the absolute working-directory path with a trailing NUL.
     syscall_file_getcwd(_frame, buffer: u64 = 0, size: u64 = 1) {
         let size = usize::try_from(size).map_err(|_| Errno::Overflow)?;
         let process = current_process()?;
-        let cwd = process.cwd();
+        let cwd = fs::vfs::working_directory_path(process.cwd_anchor()).map_err(map_fs_error)?;
         let required = cwd.len().checked_add(1).ok_or(Errno::Overflow)?;
+
         if size < required {
             return Err(Errno::Range);
         }
+
         let mut bytes = cwd;
         bytes.push(0);
         process
@@ -493,13 +631,7 @@ crate::syscall_handler! {
 }
 
 crate::syscall_handler! {
-    syscall_file_access(_frame, path: u64 = 0, mode: u64 = 1) {
-        let process = current_process()?;
-        file_access_at(&process, AT_FDCWD, path, mode, 0)
-    }
-}
-
-crate::syscall_handler! {
+    /// Checks directory-relative access using the selected credentials.
     syscall_file_accessat(
         _frame,
         dirfd: i32 = 0,
@@ -513,13 +645,7 @@ crate::syscall_handler! {
 }
 
 crate::syscall_handler! {
-    syscall_file_stat(_frame, path: u64 = 0, flags: u64 = 1, output: u64 = 2) {
-        let process = current_process()?;
-        file_stat_at(&process, AT_FDCWD, path, flags, output)
-    }
-}
-
-crate::syscall_handler! {
+    /// Encodes metadata for a directory-relative path or a descriptor.
     syscall_file_statat(
         _frame,
         dirfd: i32 = 0,
@@ -533,40 +659,17 @@ crate::syscall_handler! {
 }
 
 crate::syscall_handler! {
-    syscall_file_fstat(_frame, fd: i32 = 0, output: u64 = 1) {
-        let process = current_process()?;
-        let descriptor = process.descriptor(fd).ok_or(Errno::BadFileDescriptor)?;
-        match descriptor {
-            Descriptor::File(file) => {
-                write_user_stat(&process, output, file.getattr().map_err(map_fs_error)?, 64)
-            }
-            Descriptor::Unix(socket) => {
-                let mut stat = UserStat::anonymous(0o777, 7);
-                stat.inode = socket.id as u64;
-                write_user_stat_record(&process, output, stat, 64)
-            }
-            Descriptor::Pipe(_) => {
-                write_user_stat_record(&process, output, UserStat::anonymous(0o666, 6), 64)
-            }
-            Descriptor::SignalFd(_) => {
-                write_user_stat_record(&process, output, UserStat::anonymous(0o600, 1), 64)
-            }
-            Descriptor::Epoll(_) | Descriptor::Inotify(_) | Descriptor::TimerFd(_) | Descriptor::EventFd(_) => {
-                write_user_stat_record(&process, output, UserStat::anonymous(0o600, 1), 64)
-            }
-        }
-    }
-}
-
-crate::syscall_handler! {
+    /// Queries or changes descriptor flags and shared open status.
     syscall_file_fcntl(_frame, fd: i32 = 0, request: u64 = 1, argument: u64 = 2) {
         let process = current_process()?;
+
         if !matches!(request, F_DUPFD | F_DUPFD_CLOEXEC | F_GETFD | F_SETFD | F_GETFL)
             && let Some(Descriptor::File(file)) = process.descriptor(fd)
             && file.is_path()
         {
             return Err(Errno::BadFileDescriptor);
         }
+
         match request {
             F_DUPFD | F_DUPFD_CLOEXEC => {
                 let minimum = usize::try_from(argument).map_err(|_| Errno::Invalid)?;
@@ -595,6 +698,7 @@ crate::syscall_handler! {
                 if argument & !(O_ACCMODE | O_APPEND | O_NONBLOCK) != 0 {
                     return Err(Errno::Invalid);
                 }
+
                 match process.descriptor(fd).ok_or(Errno::BadFileDescriptor)? {
                     Descriptor::File(file) => {
                         file.set_status_flags(argument & O_APPEND != 0, argument & O_NONBLOCK != 0)
@@ -613,7 +717,11 @@ crate::syscall_handler! {
                     }
                     Descriptor::EventFd(counter) => counter.set_nonblocking(argument & O_NONBLOCK != 0),
                 }
+
                 Ok(0)
+            }
+            F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW => {
+                super::advisory::fcntl(&process, fd, request, argument)
             }
             _ => Err(Errno::Invalid),
         }
@@ -621,17 +729,21 @@ crate::syscall_handler! {
 }
 
 crate::syscall_handler! {
+    /// Creates connected pipe endpoints and publishes their descriptor numbers.
     syscall_file_pipe(_frame, output: u64 = 0, flags: u64 = 1) {
         if flags & !(PIPE_CLOEXEC | PIPE_NONBLOCK) != 0 {
             return Err(Errno::Invalid);
         }
+
         let process = current_process()?;
         let close_on_exec = flags & PIPE_CLOEXEC != 0;
         let (reader, writer) = PipeEnd::pair();
+
         if flags & PIPE_NONBLOCK != 0 {
             reader.set_nonblocking(true);
             writer.set_nonblocking(true);
         }
+
         let read_fd = process
             .install_descriptor_value(Descriptor::Pipe(reader), close_on_exec)
             .map_err(map_process_error)?;
@@ -645,9 +757,11 @@ crate::syscall_handler! {
                 return Err(error);
             }
         };
+
         let mut bytes = [0u8; size_of::<i32>() * 2];
         bytes[..4].copy_from_slice(&read_fd.to_ne_bytes());
         bytes[4..].copy_from_slice(&write_fd.to_ne_bytes());
+
         if let Err(error) = process
             .address_space()
             .write_user(VirtAddr::new(output), &bytes)
@@ -657,57 +771,58 @@ crate::syscall_handler! {
             process.close_descriptor(write_fd);
             return Err(error);
         }
+
         Ok(0)
     }
 }
 
 crate::syscall_handler! {
+    /// Copies a directory batch before committing its shared cookie.
     syscall_file_readdir(_frame, fd: i32 = 0, buffer: u64 = 1, size: u64 = 2) {
         let process = current_process()?;
         let descriptor = process.descriptor(fd).ok_or(Errno::BadFileDescriptor)?;
         let Descriptor::File(file) = descriptor else {
             return Err(Errno::NotDirectory);
         };
+
         if file.is_path() {
             return Err(Errno::BadFileDescriptor);
         }
+
         let size = checked_io_size(size)?;
         let maximum = size / USER_DIRENT_SIZE;
+
         if maximum == 0 {
             return Err(Errno::Invalid);
         }
-        let entries = file.readdir(maximum).map_err(map_fs_error)?;
-        let output_size = entries
-            .len()
-            .checked_mul(USER_DIRENT_SIZE)
-            .ok_or(Errno::Overflow)?;
-        let mut output = zeroed_bytes(output_size)?;
-        for (index, entry) in entries.iter().enumerate() {
-            let record = &mut output[index * USER_DIRENT_SIZE..][..USER_DIRENT_SIZE];
-            record[..8].copy_from_slice(&entry.key.node.get().to_ne_bytes());
-            record[8..16].copy_from_slice(&entry.offset.to_ne_bytes());
-            record[16..18].copy_from_slice(&(USER_DIRENT_SIZE as u16).to_ne_bytes());
-            record[18] = dirent_kind(entry.kind);
-            let length = entry.name.len().min(255);
-            record[19..19 + length].copy_from_slice(&entry.name[..length]);
-            record[19 + length] = 0;
-        }
-        process
-            .address_space()
-            .write_user(VirtAddr::new(buffer), &output)
-            .map_err(map_memory_error)?;
-        Ok(output.len() as u64)
+        file.read_directory(maximum, map_fs_error, |entries| {
+            let output_size = entries.len() * USER_DIRENT_SIZE;
+
+            if output_size == 0 {
+                return Ok(0);
+            }
+
+            let mut output = zeroed_bytes(output_size)?;
+
+            for (entry, record) in entries.iter().zip(output.as_chunks_mut::<USER_DIRENT_SIZE>().0) {
+                record[..8].copy_from_slice(&entry.key.node.get().to_ne_bytes());
+                record[8..16].copy_from_slice(&entry.offset.to_ne_bytes());
+                record[16..18].copy_from_slice(&(USER_DIRENT_SIZE as u16).to_ne_bytes());
+                record[18] = dirent_kind(entry.kind);
+                let length = entry.name.len().min(fs::path::MAX_NAME_LEN);
+                record[19..19 + length].copy_from_slice(&entry.name[..length]);
+            }
+            process
+                .address_space()
+                .write_user(VirtAddr::new(buffer), &output)
+                .map_err(map_memory_error)?;
+            Ok(output_size as u64)
+        })
     }
 }
 
 crate::syscall_handler! {
-    syscall_file_readlink(_frame, path: u64 = 0, buffer: u64 = 1, size: u64 = 2) {
-        let process = current_process()?;
-        file_readlink_at(&process, AT_FDCWD, path, buffer, size)
-    }
-}
-
-crate::syscall_handler! {
+    /// Copies a symbolic link target using the supplied directory anchor.
     syscall_file_readlinkat(
         _frame,
         dirfd: i32 = 0,
@@ -721,13 +836,7 @@ crate::syscall_handler! {
 }
 
 crate::syscall_handler! {
-    syscall_file_unlink(_frame, path: u64 = 0, flags: u64 = 1) {
-        let process = current_process()?;
-        file_unlink_at(&process, AT_FDCWD, path, flags)
-    }
-}
-
-crate::syscall_handler! {
+    /// Removes a name relative to a directory descriptor.
     syscall_file_unlinkat(_frame, dirfd: i32 = 0, path: u64 = 1, flags: u64 = 2) {
         let process = current_process()?;
         file_unlink_at(&process, dirfd, path, flags)
@@ -735,13 +844,7 @@ crate::syscall_handler! {
 }
 
 crate::syscall_handler! {
-    syscall_file_mkdir(_frame, path: u64 = 0, mode: u64 = 1) {
-        let process = current_process()?;
-        file_mkdir_at(&process, AT_FDCWD, path, mode)
-    }
-}
-
-crate::syscall_handler! {
+    /// Creates a directory relative to a directory descriptor.
     syscall_file_mkdirat(_frame, dirfd: i32 = 0, path: u64 = 1, mode: u64 = 2) {
         let process = current_process()?;
         file_mkdir_at(&process, dirfd, path, mode)
@@ -749,28 +852,7 @@ crate::syscall_handler! {
 }
 
 crate::syscall_handler! {
-    syscall_file_fchmod(_frame, fd: i32 = 0, mode: u64 = 1) {
-        let process = current_process()?;
-        let descriptor = process.descriptor(fd).ok_or(Errno::BadFileDescriptor)?;
-        let Descriptor::File(file) = descriptor else {
-            return Err(Errno::BadFileDescriptor);
-        };
-        if file.is_path() {
-            return Err(Errno::BadFileDescriptor);
-        }
-        change_mode(file.vnode(), &process.credentials(), mode as u16)?;
-        Ok(0)
-    }
-}
-
-crate::syscall_handler! {
-    syscall_file_rename(_frame, source: u64 = 0, target: u64 = 1) {
-        let process = current_process()?;
-        file_rename_at(&process, AT_FDCWD, source, AT_FDCWD, target)
-    }
-}
-
-crate::syscall_handler! {
+    /// Renames paths with independent source and target anchors.
     syscall_file_renameat(
         _frame,
         source_dirfd: i32 = 0,
@@ -784,6 +866,7 @@ crate::syscall_handler! {
 }
 
 crate::syscall_handler! {
+    /// Changes mode bits on the resolved path or descriptor.
     syscall_file_fchmodat(
         _frame,
         dirfd: i32 = 0,
@@ -797,6 +880,7 @@ crate::syscall_handler! {
 }
 
 crate::syscall_handler! {
+    /// Applies explicit or clock-derived access and modification timestamps.
     syscall_file_utimensat(_frame, dirfd: i32 = 0, path: u64 = 1, times: u64 = 2, flags: u64 = 3) {
         let process = current_process()?;
         file_utimens_at(&process, dirfd, path, times, flags)
@@ -804,6 +888,7 @@ crate::syscall_handler! {
 }
 
 crate::syscall_handler! {
+    /// Links a source vnode into an independently anchored directory.
     syscall_file_linkat(
         _frame,
         source_dirfd: i32 = 0,
@@ -825,6 +910,7 @@ crate::syscall_handler! {
 }
 
 crate::syscall_handler! {
+    /// Creates a symlink from a target supplied as userspace bytes.
     syscall_file_symlinkat(
         _frame,
         target: u64 = 0,
@@ -837,6 +923,7 @@ crate::syscall_handler! {
 }
 
 crate::syscall_handler! {
+    /// Collects descriptor readiness and optionally waits for a change.
     syscall_file_poll(_frame, poll_fds: u64 = 0, count: u64 = 1, timeout_ms: i32 = 2) {
         const POLL_FD_SIZE: usize = size_of::<i32>() + size_of::<i16>() * 2;
         const POLL_INTERVAL_NS: u64 = 1_000_000;
@@ -844,20 +931,24 @@ crate::syscall_handler! {
         // A process cannot hold more descriptors than the table allows, so a
         // larger set is always a malformed request rather than a huge wait.
         let count = usize::try_from(count).map_err(|_| Errno::Invalid)?;
+
         if count > proc::MAX_FILES {
             return Err(Errno::Invalid);
         }
+
         let byte_len = count
             .checked_mul(POLL_FD_SIZE)
             .ok_or(Errno::Invalid)?;
         let process = current_process()?;
         let mut bytes = zeroed_bytes(byte_len)?;
+
         if byte_len != 0 {
             process
                 .address_space()
                 .read_user(VirtAddr::new(poll_fds), &mut bytes)
                 .map_err(map_memory_error)?;
         }
+
         let (records, remainder) = bytes.as_chunks::<POLL_FD_SIZE>();
         debug_assert!(remainder.is_empty());
         let mut entries = Vec::new();
@@ -879,9 +970,11 @@ crate::syscall_handler! {
         fds.try_reserve_exact(entries.len())
             .map_err(|_| Errno::OutOfMemory)?;
         fds.extend(entries.iter().map(|entry| entry.fd));
+
         loop {
             let mut ready = 0usize;
             let descriptors = process.descriptors(&fds);
+
             // Arm signal interruption before sleeping so a blocked poll can be
             // aborted by a signal instead of waiting forever.
             let mut wait_events = Vec::new();
@@ -890,13 +983,16 @@ crate::syscall_handler! {
                 .map_err(|_| Errno::OutOfMemory)?;
             wait_events.push(process.interrupt_event().into());
             let mut event_driven = true;
+
             for (entry, descriptor) in entries.iter().zip(&descriptors) {
                 if entry.fd < 0 {
                     continue;
                 }
+
                 let Some(descriptor) = descriptor else {
                     continue;
                 };
+
                 let requested = PollEvents::from_bits_retain(entry.events as u16)
                     | PollEvents::ERR
                     | PollEvents::HUP;
@@ -905,44 +1001,53 @@ crate::syscall_handler! {
             wait_events.sort_unstable_by_key(|event| &**event as *const Event as usize);
             wait_events.dedup_by_key(|event| &**event as *const Event as usize);
             let listeners = wait_events.iter().map(|event| event.listen()).collect::<Vec<_>>();
+
             for (entry, descriptor) in entries.iter_mut().zip(&descriptors) {
                 entry.revents = 0;
+
                 if entry.fd < 0 {
                     continue;
                 }
+
                 let requested = PollEvents::from_bits_retain(entry.events as u16);
                 let events = match descriptor {
                     Some(descriptor) => descriptor.poll(requested),
                     None => PollEvents::NVAL,
                 };
                 entry.revents = events.bits() as i16;
+
                 if !events.is_empty() {
                     ready += 1;
                 }
             }
 
             let now = clock::monotonic_ns();
+
             if ready != 0 || timeout_ms == 0 || deadline.is_some_and(|value| now >= value) {
                 let (records, remainder) = bytes.as_chunks_mut::<POLL_FD_SIZE>();
                 debug_assert!(remainder.is_empty());
+
                 for (entry, record) in entries.iter().zip(records) {
                     record[..4].copy_from_slice(&entry.fd.to_ne_bytes());
                     record[4..6].copy_from_slice(&entry.events.to_ne_bytes());
                     record[6..8].copy_from_slice(&entry.revents.to_ne_bytes());
                 }
+
                 if byte_len != 0 {
                     process
                         .address_space()
                         .write_user(VirtAddr::new(poll_fds), &bytes)
                         .map_err(map_memory_error)?;
                 }
+
                 return Ok(ready as u64);
             }
 
             if process.prepare_interrupt_wait() {
                 return Err(Errno::Interrupted);
             }
-            if event_driven && wait_events.len() > 1 {
+
+            if event_driven {
                 if let Some(deadline) = deadline {
                     let remaining = deadline.saturating_sub(now).max(1);
                     let _ = clock::wait_listeners_timeout(
@@ -962,13 +1067,16 @@ crate::syscall_handler! {
     }
 }
 
+/// Resolves the pathname, opens an object, and installs a descriptor for it.
 fn file_open_at(process: &Process, dirfd: i32, path: u64, flags: u64, mode: u64) -> Result<u64> {
     let AtPath::Vfs { base, path } = resolve_at_path(process, dirfd, path, EmptyPath::Reject)?
     else {
         unreachable!("non-empty paths cannot resolve to pipes");
     };
+
     let open_flags = parse_open_flags(flags)?;
     let mode = process.apply_umask(mode as u16);
+
     let file = fs::open_at(&process.credentials(), &base, &path, open_flags, mode)
         .map_err(map_fs_error)?;
     let fd = process
@@ -988,22 +1096,28 @@ fn file_open_at(process: &Process, dirfd: i32, path: u64, flags: u64, mode: u64)
     {
         process.set_controlling_tty(file);
     }
+
     Ok(fd as u64)
 }
 
+/// Checks requested access with the real or effective credentials selected by the caller.
 fn file_access_at(process: &Process, dirfd: i32, path: u64, mode: u64, flags: u64) -> Result<u64> {
     if mode & !0o7 != 0 || flags & !(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
         return Err(Errno::Invalid);
     }
+
     let empty = if flags & AT_EMPTY_PATH != 0 {
         EmptyPath::AllowAny
     } else {
         EmptyPath::Reject
     };
+
     let mut credentials = process.credentials();
+
     if flags & AT_EACCESS == 0 {
         credentials.use_real_ids();
     }
+
     let (permissions, kind) = match resolve_at_path(process, dirfd, path, empty)? {
         AtPath::Vfs { base, path } => {
             let anchor = if path.is_empty() {
@@ -1012,8 +1126,10 @@ fn file_access_at(process: &Process, dirfd: i32, path: u64, mode: u64, flags: u6
                 fs::resolve_at(&credentials, &base, &path, flags & AT_SYMLINK_NOFOLLOW == 0)
                     .map_err(map_fs_error)?
             };
+
             fs::vfs::check_access(&credentials, anchor.vnode(), mode as u16)
                 .map_err(map_fs_error)?;
+
             if mode & u64::from(fs::vfs::WRITE) != 0
                 && anchor.filesystem().read_only()
                 && matches!(
@@ -1023,18 +1139,22 @@ fn file_access_at(process: &Process, dirfd: i32, path: u64, mode: u64, flags: u6
             {
                 return Err(Errno::ReadOnly);
             }
+
             return Ok(0);
         }
         AtPath::Pipe => (0o666, VnodeKind::Fifo),
         AtPath::Anonymous => (0o600, VnodeKind::Regular),
         AtPath::Socket(_) => (0o777, VnodeKind::Socket),
     };
+
     if !fs::vfs::mode_allows(&credentials, 0, 0, permissions, kind, mode as u16) {
         return Err(Errno::Access);
     }
+
     Ok(0)
 }
 
+/// Resolves a vnode or descriptor and encodes the requested stat ABI revision.
 fn file_stat_at(process: &Process, dirfd: i32, path: u64, flags: u64, output: u64) -> Result<u64> {
     const EXTENDED: u64 = 1 << 31;
     const OWNERSHIP: u64 = 1 << 30;
@@ -1045,15 +1165,18 @@ fn file_stat_at(process: &Process, dirfd: i32, path: u64, flags: u64, output: u6
     } else {
         64
     };
+
     if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | EXTENDED | OWNERSHIP) != 0
     {
         return Err(Errno::Invalid);
     }
+
     let empty = if flags & AT_EMPTY_PATH != 0 {
         EmptyPath::AllowAny
     } else {
         EmptyPath::Reject
     };
+
     match resolve_at_path(process, dirfd, path, empty)? {
         AtPath::Vfs { base, path } => {
             let vnode = lookup_at(
@@ -1083,6 +1206,7 @@ fn file_stat_at(process: &Process, dirfd: i32, path: u64, flags: u64, output: u6
     }
 }
 
+/// Copies the symlink target without interpreting it or appending a NUL byte.
 fn file_readlink_at(
     process: &Process,
     dirfd: i32,
@@ -1090,14 +1214,17 @@ fn file_readlink_at(
     buffer: u64,
     size: u64,
 ) -> Result<u64> {
-    let size = clamped_io_size(size)?;
+    let size = clamped_io_size(size);
+
     if size == 0 {
         return Err(Errno::Invalid);
     }
+
     let AtPath::Vfs { base, path } = resolve_at_path(process, dirfd, path, EmptyPath::AllowVfs)?
     else {
         unreachable!("pipe paths are rejected by the resolver");
     };
+
     let target = lookup_at(&process.credentials(), &base, &path, false)?
         .readlink()
         .map_err(map_fs_error)?;
@@ -1109,10 +1236,12 @@ fn file_readlink_at(
     Ok(length as u64)
 }
 
+/// Removes a pathname or an empty directory according to the flags.
 fn file_unlink_at(process: &Process, dirfd: i32, path: u64, flags: u64) -> Result<u64> {
     if flags & !AT_REMOVEDIR != 0 {
         return Err(Errno::Invalid);
     }
+
     let AtPath::Vfs { base, path } = resolve_at_path(process, dirfd, path, EmptyPath::Reject)?
     else {
         unreachable!("non-empty paths cannot resolve to pipes");
@@ -1124,9 +1253,11 @@ fn file_unlink_at(process: &Process, dirfd: i32, path: u64, flags: u64) -> Resul
         flags & AT_REMOVEDIR != 0,
     )
     .map_err(map_fs_error)?;
+
     Ok(0)
 }
 
+/// Creates a directory using the caller's mode mask.
 fn file_mkdir_at(process: &Process, dirfd: i32, path: u64, mode: u64) -> Result<u64> {
     let AtPath::Vfs { base, path } = resolve_at_path(process, dirfd, path, EmptyPath::Reject)?
     else {
@@ -1139,37 +1270,61 @@ fn file_mkdir_at(process: &Process, dirfd: i32, path: u64, mode: u64) -> Result<
         process.apply_umask(mode as u16),
     )
     .map_err(map_fs_error)?;
+
     Ok(0)
 }
 
+/// Resolves a path or descriptor and validates the requested mode change.
 fn file_chmod_at(process: &Process, dirfd: i32, path: u64, mode: u64, flags: u64) -> Result<u64> {
     if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
         return Err(Errno::Invalid);
     }
+
+    // A null path with no flags is the native descriptor-only fchmod request.
+    if path == 0 && flags == 0 {
+        let Some(Descriptor::File(file)) = process.descriptor(dirfd) else {
+            return Err(Errno::BadFileDescriptor);
+        };
+
+        if file.is_path() {
+            return Err(Errno::BadFileDescriptor);
+        }
+
+        change_mode(file.vnode(), &process.credentials(), mode as u16)?;
+        return Ok(0);
+    }
+
     let empty = if flags & AT_EMPTY_PATH != 0 {
         EmptyPath::AllowVfs
     } else {
         EmptyPath::Reject
     };
+
     let AtPath::Vfs { base, path } = resolve_at_path(process, dirfd, path, empty)? else {
         unreachable!("pipe paths are rejected by the resolver");
     };
+
     let credentials = process.credentials();
     let vnode = lookup_at(&credentials, &base, &path, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+
     if flags & AT_SYMLINK_NOFOLLOW != 0 && vnode.kind() == VnodeKind::Symlink {
         return Err(Errno::NotSupported);
     }
     change_mode(&vnode, &credentials, mode as u16)?;
+
     Ok(0)
 }
 
+/// Checks owner permissions under the topology gate and applies mode bits.
 fn change_mode(vnode: &Vnode, credentials: &Credentials, mut mode: u16) -> Result<()> {
     let _mutation = fs::namespace::topology();
     let attrs = vnode.getattr().map_err(map_fs_error)?;
+
     if !credentials.is_root() {
         if credentials.users.effective != attrs.uid {
             return Err(Errno::Permission);
         }
+
         if !credentials.in_group(attrs.gid) {
             mode &= !0o2000;
         }
@@ -1182,11 +1337,13 @@ fn change_mode(vnode: &Vnode, credentials: &Credentials, mut mode: u16) -> Resul
         .map_err(map_fs_error)
 }
 
+/// Checks permission to change ownership and clears regular-file set-ID bits when required.
 fn change_owner(vnode: &Vnode, credentials: &Credentials, uid: u32, gid: u32) -> Result<()> {
     let _mutation = fs::namespace::topology();
     let attrs = vnode.getattr().map_err(map_fs_error)?;
     let uid = (uid != INVALID_ID).then_some(uid);
     let gid = (gid != INVALID_ID).then_some(gid);
+
     if !credentials.is_root()
         && (credentials.users.effective != attrs.uid
             || uid.is_some_and(|id| id != attrs.uid)
@@ -1194,6 +1351,7 @@ fn change_owner(vnode: &Vnode, credentials: &Credentials, uid: u32, gid: u32) ->
     {
         return Err(Errno::Permission);
     }
+
     let mode = (attrs.kind == VnodeKind::Regular && (uid.is_some() || gid.is_some()))
         .then_some(attrs.mode & !0o6000);
     vnode
@@ -1207,32 +1365,27 @@ fn change_owner(vnode: &Vnode, credentials: &Credentials, uid: u32, gid: u32) ->
 }
 
 crate::syscall_handler! {
-    syscall_file_fchown(_frame, fd: i32 = 0, uid: u32 = 1, gid: u32 = 2) {
-        let process = current_process()?;
-        let Some(Descriptor::File(file)) = process.descriptor(fd) else {
-            return Err(Errno::BadFileDescriptor);
-        };
-        if file.is_path() {
-            return Err(Errno::BadFileDescriptor);
-        }
-        change_owner(file.vnode(), &process.credentials(), uid, gid)?;
-        Ok(0)
-    }
-}
-
-crate::syscall_handler! {
+    /// Changes ownership through a directory-relative path or descriptor.
     syscall_file_fchownat(_frame, dirfd: i32 = 0, path: u64 = 1, uid: u32 = 2, gid: u32 = 3, flags: u64 = 4) {
         if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
             return Err(Errno::Invalid);
         }
+
         let process = current_process()?;
         let credentials = process.credentials();
-        let empty = if flags & AT_EMPTY_PATH != 0 { EmptyPath::AllowVfs } else { EmptyPath::Reject };
+        let empty = if flags & AT_EMPTY_PATH != 0 {
+            EmptyPath::AllowVfs
+        } else {
+            EmptyPath::Reject
+        };
+
         let AtPath::Vfs { base, path } = resolve_at_path(&process, dirfd, path, empty)? else {
             unreachable!("ownership changes require a vnode");
         };
+
         let vnode = lookup_at(&credentials, &base, &path, flags & AT_SYMLINK_NOFOLLOW == 0)?;
         change_owner(&vnode, &credentials, uid, gid)?;
+
         Ok(0)
     }
 }
@@ -1271,6 +1424,7 @@ fn file_utimens_at(
                 .all(|ts| i64::from_ne_bytes(ts[8..].try_into().unwrap()) == UTIME_NOW),
         )
     };
+
     if accessed_ns.is_none() && modified_ns.is_none() {
         return Ok(0);
     }
@@ -1287,13 +1441,16 @@ fn file_utimens_at(
         } else {
             EmptyPath::Reject
         };
+
         let AtPath::Vfs { base, path } = resolve_at_path(process, dirfd, path, empty)? else {
             unreachable!("timestamp updates require a vnode");
         };
         lookup_at(&credentials, &base, &path, flags & AT_SYMLINK_NOFOLLOW == 0)?
     };
+
     let _mutation = fs::namespace::topology();
     let attrs = vnode.getattr().map_err(map_fs_error)?;
+
     if !credentials.is_root() && credentials.users.effective != attrs.uid {
         if !both_now {
             return Err(Errno::Permission);
@@ -1314,6 +1471,7 @@ fn file_utimens_at(
 fn decode_timestamp(bytes: &[u8; 16], now: i64) -> Result<Option<i64>> {
     let (seconds, nanos) = bytes.split_at(8);
     let nanos = i64::from_ne_bytes(nanos.try_into().unwrap());
+
     match nanos {
         UTIME_NOW => Ok(Some(now)),
         UTIME_OMIT => Ok(None),
@@ -1326,6 +1484,7 @@ fn decode_timestamp(bytes: &[u8; 16], now: i64) -> Result<Option<i64>> {
     }
 }
 
+/// Resolves the two directory anchors and submits an atomic namespace rename.
 fn file_rename_at(
     process: &Process,
     source_dirfd: i32,
@@ -1340,6 +1499,7 @@ fn file_rename_at(
     else {
         unreachable!("non-empty paths cannot resolve to pipes");
     };
+
     let AtPath::Vfs {
         base: target_base,
         path: target,
@@ -1355,9 +1515,11 @@ fn file_rename_at(
         &target,
     )
     .map_err(map_fs_error)?;
+
     Ok(0)
 }
 
+/// Resolves the two directory anchors and applies the source follow policy.
 fn file_link_at(
     process: &Process,
     source_dirfd: i32,
@@ -1369,11 +1531,13 @@ fn file_link_at(
     if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
         return Err(Errno::Invalid);
     }
+
     let source_empty = if flags & AT_EMPTY_PATH != 0 {
         EmptyPath::AllowVfs
     } else {
         EmptyPath::Reject
     };
+
     let AtPath::Vfs {
         base: source_base,
         path: source,
@@ -1381,6 +1545,7 @@ fn file_link_at(
     else {
         unreachable!("pipe paths are rejected by the resolver");
     };
+
     let AtPath::Vfs {
         base: target_base,
         path: target,
@@ -1397,9 +1562,11 @@ fn file_link_at(
         &target,
     )
     .map_err(map_fs_error)?;
+
     Ok(0)
 }
 
+/// Reads a byte link target and creates it relative to the supplied anchor.
 fn file_symlink_at(process: &Process, target: u64, dirfd: i32, path: u64) -> Result<u64> {
     let target = read_user_path(process, target)?;
     let AtPath::Vfs { base, path } = resolve_at_path(process, dirfd, path, EmptyPath::Reject)?
@@ -1407,9 +1574,11 @@ fn file_symlink_at(process: &Process, target: u64, dirfd: i32, path: u64) -> Res
         unreachable!("non-empty paths cannot resolve to pipes");
     };
     fs::symlink_at(&process.credentials(), &target, &base, &path).map_err(map_fs_error)?;
+
     Ok(0)
 }
 
+/// Reads a userspace path and selects its root, working directory, or descriptor anchor.
 fn resolve_at_path(
     process: &Process,
     dirfd: i32,
@@ -1417,12 +1586,14 @@ fn resolve_at_path(
     empty: EmptyPath,
 ) -> Result<AtPath> {
     let path = read_user_path(process, address)?;
+
     if path.first() == Some(&b'/') {
         return Ok(AtPath::Vfs {
             base: fs::root_anchor().map_err(map_fs_error)?,
             path,
         });
     }
+
     if path.is_empty() && matches!(empty, EmptyPath::Reject) {
         return Err(Errno::NoEntry);
     }
@@ -1439,6 +1610,7 @@ fn resolve_at_path(
             if !path.is_empty() && file.vnode().kind() != VnodeKind::Directory {
                 return Err(Errno::NotDirectory);
             }
+
             Ok(AtPath::Vfs {
                 base: file.path_anchor(),
                 path,
@@ -1483,6 +1655,7 @@ fn resolve_at_path(
     }
 }
 
+/// Resolves a nonempty path or returns the vnode named by its descriptor.
 fn lookup_at(
     credentials: &Credentials,
     base: &PathAnchor,
@@ -1499,6 +1672,7 @@ fn lookup_at(
         .map_err(map_fs_error)
 }
 
+/// Validates and translates userspace access, creation, and status bits.
 fn parse_open_flags(flags: u64) -> Result<OpenFlags> {
     if flags & O_PATH != 0 {
         let mut result = OpenFlags::PATH;
@@ -1506,6 +1680,7 @@ fn parse_open_flags(flags: u64) -> Result<OpenFlags> {
         result.set(OpenFlags::NOFOLLOW, flags & O_NOFOLLOW != 0);
         return Ok(result);
     }
+
     let allowed = O_ACCMODE
         | O_CREAT
         | O_EXCL
@@ -1535,9 +1710,11 @@ fn parse_open_flags(flags: u64) -> Result<OpenFlags> {
     open_flags.set(OpenFlags::NOFOLLOW, flags & O_NOFOLLOW != 0);
     open_flags.set(OpenFlags::NONBLOCK, flags & O_NONBLOCK != 0);
     open_flags.set(OpenFlags::NOCTTY, flags & O_NOCTTY != 0);
+
     Ok(open_flags)
 }
 
+/// Snapshots the process identity and terminal session state for a device callback.
 fn ioctl_context(process: &Process) -> Result<IoctlContext> {
     Ok(IoctlContext {
         process_id: process.pid(),
@@ -1547,6 +1724,7 @@ fn ioctl_context(process: &Process) -> Result<IoctlContext> {
     })
 }
 
+/// Converts vnode attributes and device identity to the syscall's stat record.
 fn write_user_stat(
     process: &Process,
     output: u64,
@@ -1574,8 +1752,8 @@ fn write_user_stat(
     )
 }
 
-/// The complete record is assembled once and copied to user memory in a single
-/// transfer, so a partially written structure can never be observed.
+/// Encodes the native stat fields and copies the ABI revision requested by the
+/// caller. A fault during a multi-page copy may leave a partial user record.
 fn write_user_stat_record(
     process: &Process,
     output: u64,
@@ -1602,6 +1780,7 @@ fn write_user_stat_record(
     Ok(0)
 }
 
+/// Encodes a vnode type for the native stat ABI.
 fn vnode_kind(kind: VnodeKind) -> u32 {
     match kind {
         VnodeKind::Regular => 1,
@@ -1614,6 +1793,7 @@ fn vnode_kind(kind: VnodeKind) -> u32 {
     }
 }
 
+/// Encodes a vnode type using the directory-entry ABI values.
 fn dirent_kind(kind: VnodeKind) -> u8 {
     match kind {
         VnodeKind::Regular => 8,
@@ -1628,9 +1808,10 @@ fn dirent_kind(kind: VnodeKind) -> u8 {
 
 /// Open-status flags shared by fcntl and procfs descriptor metadata.
 pub(super) fn descriptor_open_flags(descriptor: &Descriptor, close_on_exec: bool) -> u64 {
+    let descriptor_flags = if close_on_exec { O_CLOEXEC } else { 0 };
     let (access, nonblocking) = match descriptor {
         Descriptor::File(file) => {
-            return open_flags_to_user(file.flags()) | if close_on_exec { O_CLOEXEC } else { 0 };
+            return open_flags_to_user(file.flags()) | descriptor_flags;
         }
         Descriptor::Unix(socket) => (O_RDWR, socket.is_nonblocking()),
         Descriptor::Pipe(pipe) => (pipe.access_mode(), pipe.is_nonblocking()),
@@ -1640,9 +1821,13 @@ pub(super) fn descriptor_open_flags(descriptor: &Descriptor, close_on_exec: bool
         Descriptor::TimerFd(fd) => (0, fd.is_nonblocking()),
         Descriptor::EventFd(fd) => (O_RDWR, fd.is_nonblocking()),
     };
-    access | if nonblocking { O_NONBLOCK } else { 0 } | if close_on_exec { O_CLOEXEC } else { 0 }
+
+    let status_flags = if nonblocking { O_NONBLOCK } else { 0 };
+
+    access | status_flags | descriptor_flags
 }
 
+/// Converts shared description flags to the values consumed by fcntl and procfs.
 fn open_flags_to_user(flags: OpenFlags) -> u64 {
     if flags.contains(OpenFlags::PATH) {
         return O_PATH
@@ -1657,6 +1842,7 @@ fn open_flags_to_user(flags: OpenFlags) -> u64 {
                 0
             };
     }
+
     let mut result = match (
         flags.contains(OpenFlags::READ),
         flags.contains(OpenFlags::WRITE),
@@ -1665,15 +1851,50 @@ fn open_flags_to_user(flags: OpenFlags) -> u64 {
         (false, true) => O_WRONLY,
         _ => 0,
     };
+
     if flags.contains(OpenFlags::APPEND) {
         result |= O_APPEND;
     }
+
     if flags.contains(OpenFlags::NONBLOCK) {
         result |= O_NONBLOCK;
     }
     result
 }
 
+/// Checks access for a zero-length transfer without touching a buffer or device.
+fn validate_empty_io(descriptor: &Descriptor, writing: bool) -> Result<()> {
+    let permitted = match descriptor {
+        Descriptor::File(file) => {
+            let required = if writing {
+                OpenFlags::WRITE
+            } else {
+                OpenFlags::READ
+            };
+
+            if !file.flags().contains(required) {
+                return Err(Errno::BadFileDescriptor);
+            }
+
+            if file.vnode().kind() == VnodeKind::Directory {
+                return Err(Errno::IsDirectory);
+            }
+            true
+        }
+        Descriptor::Pipe(pipe) => pipe.access_mode() != if writing { 0 } else { O_WRONLY },
+        Descriptor::Unix(_) | Descriptor::EventFd(_) => true,
+        Descriptor::SignalFd(_) | Descriptor::Inotify(_) | Descriptor::TimerFd(_) => !writing,
+        Descriptor::Epoll(_) => false,
+    };
+
+    if permitted {
+        Ok(())
+    } else {
+        Err(Errno::BadFileDescriptor)
+    }
+}
+
+/// Dispatches a read to the backend represented by the descriptor.
 fn descriptor_read(descriptor: &Descriptor, sink: &mut IoSink<'_>) -> Result<usize> {
     match descriptor {
         Descriptor::File(file) => file.read(sink).map_err(map_fs_error),
@@ -1687,6 +1908,7 @@ fn descriptor_read(descriptor: &Descriptor, sink: &mut IoSink<'_>) -> Result<usi
     }
 }
 
+/// Dispatches a write to a backend that accepts byte input.
 fn descriptor_write(descriptor: &Descriptor, source: &IoSource<'_>) -> Result<usize> {
     match descriptor {
         Descriptor::File(file) => file.write(source).map_err(map_fs_error),
@@ -1700,6 +1922,7 @@ fn descriptor_write(descriptor: &Descriptor, source: &IoSource<'_>) -> Result<us
     }
 }
 
+/// Sends the applicable stop signal before a background controlling-terminal transfer.
 fn check_terminal_job_control(
     process: &Process,
     descriptor: &Descriptor,
@@ -1708,12 +1931,15 @@ fn check_terminal_job_control(
     let Descriptor::File(file) = descriptor else {
         return Ok(());
     };
+
     if process.controlling_tty_key() != Some(file.vnode().key()) {
         return Ok(());
     }
+
     let Some(terminal) = file.terminal_state() else {
         return Ok(());
     };
+
     if terminal.session <= 0
         || terminal.session as usize != process.session()
         || terminal.foreground_group <= 0
@@ -1729,6 +1955,7 @@ fn check_terminal_job_control(
         proc::signal::SIGTTIN
     };
     proc::signal::send_kernel_process_group(process.process_group(), signal);
+
     Err(Errno::Interrupted)
 }
 
@@ -1736,27 +1963,33 @@ fn check_terminal_job_control(
 ///
 /// POSIX allows a short transfer, so an oversized request is truncated rather
 /// than rejected.
-fn clamped_io_size(size: u64) -> Result<usize> {
-    Ok(usize::try_from(size).unwrap_or(usize::MAX).min(MAX_IO_SIZE))
+fn clamped_io_size(size: u64) -> usize {
+    size.min(MAX_IO_SIZE as u64) as usize
 }
 
+/// Validates the buffer length for transfers whose record layout cannot be shortened.
 fn checked_io_size(size: u64) -> Result<usize> {
     let size = usize::try_from(size).map_err(|_| Errno::Overflow)?;
+
     if size > MAX_IO_SIZE {
         return Err(Errno::Invalid);
     }
+
     Ok(size)
 }
 
+/// Allocates a zero-filled syscall staging buffer with fallible allocation.
 fn zeroed_bytes(length: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(length)
         .map_err(|_| Errno::OutOfMemory)?;
     bytes.resize(length, 0);
+
     Ok(bytes)
 }
 
+/// Preserves pipe-specific failures at the syscall boundary.
 fn map_pipe_error(error: PipeError) -> Errno {
     match error {
         PipeError::NoReader => Errno::NoDeviceAddress,
@@ -1774,11 +2007,22 @@ fn map_pipe_error(error: PipeError) -> Errno {
 }
 
 crate::syscall_handler! {
+    /// Creates a FIFO with the caller's requested mode and creation mask.
     syscall_file_mknodat(_frame, dirfd: i32 = 0, path: u64 = 1, mode: u64 = 2, device: u64 = 3) {
-        if mode & !0o177777 != 0 || mode & 0o170000 != 0o010000 || device != 0 { return Err(Errno::NotSupported); }
+        if mode & !0o177777 != 0 || mode & 0o170000 != 0o010000 || device != 0 {
+            return Err(Errno::NotSupported);
+        }
+
         let process = current_process()?;
-        let AtPath::Vfs { base, path } = resolve_at_path(&process, dirfd, path, EmptyPath::Reject)? else { return Err(Errno::NotDirectory); };
-        fs::vfs::create_fifo_at(&process.credentials(), &base, &path, mode as u16 & 0o7777 & !process.umask()).map_err(map_fs_error)?;
+        let AtPath::Vfs { base, path } =
+            resolve_at_path(&process, dirfd, path, EmptyPath::Reject)?
+        else {
+            return Err(Errno::NotDirectory);
+        };
+
+        let mode = mode as u16 & 0o7777 & !process.umask();
+        fs::vfs::create_fifo_at(&process.credentials(), &base, &path, mode).map_err(map_fs_error)?;
+
         Ok(0)
     }
 }

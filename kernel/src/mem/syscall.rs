@@ -116,8 +116,13 @@ crate::syscall_handler! {
             if !device {
                 maximum |= VmProtection::EXECUTE;
             }
-            if flags & MAP_PRIVATE != 0 || file.flags().contains(OpenFlags::WRITE) {
+            if flags & MAP_PRIVATE != 0
+                || (file.flags().contains(OpenFlags::WRITE) && !object.is_read_only())
+            {
                 maximum |= VmProtection::WRITE;
+            }
+            if !maximum.contains(protection) {
+                return Err(Errno::Access);
             }
             let shared_writer = if flags & MAP_SHARED != 0 && maximum.contains(VmProtection::WRITE) {
                 vnode.begin_shared_write().map_err(map_fs_error)?

@@ -505,17 +505,21 @@ impl VmMap {
     ) -> Result<Option<FaultSnapshot>> {
         let entry = self.entry(address)?;
         entry.check_access(access)?;
+        let relative = entry.page_offset(address.align_down().as_u64());
+        let object_index = entry.object_offset + relative;
+        if let Some(object) = &entry.object {
+            object.check_file_page(object_index)?;
+        }
         if entry.needs_copy && (access == FaultAccess::Write || entry.object.is_none()) {
             return Ok(None);
         }
-        let relative = entry.page_offset(address.align_down().as_u64());
         let index = entry.amap.as_ref().map_or(0, MapRef::offset) + relative;
         Ok(Some(FaultSnapshot {
             anonymous: entry.amap.as_ref().map(MapRef::downgrade),
             index,
             source: entry.amap.as_ref().and_then(|amap| amap.lookup(index)),
             object: entry.object.clone(),
-            object_index: entry.object_offset + relative,
+            object_index,
             protection: entry.protection,
             private: entry.private,
             needs_copy: entry.needs_copy,
@@ -587,8 +591,14 @@ impl VmMap {
                 child_entry.needs_copy = true;
                 if copy_writers
                     && let Some(amap) = &entry.amap
-                    && let Some(copied) =
-                        amap.copy_for_fork(amap.offset(), (entry.end - entry.start) / PAGE_SIZE)?
+                    && let Some(copied) = amap.copy_for_fork(
+                        amap.offset(),
+                        (entry.end - entry.start) / PAGE_SIZE,
+                        entry
+                            .object
+                            .as_deref()
+                            .map(|object| (object, entry.object_offset)),
+                    )?
                 {
                     child_entry.amap = Some(copied);
                     child_entry.needs_copy = false;

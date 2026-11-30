@@ -90,6 +90,8 @@ pub struct VmPage {
     backing: Owned<PageBacking>,
     resident: AtomicPtr<phys::Page>,
     executable: AtomicBool,
+    /// A file shrink discarded this private copy's entire page.
+    file_copy_discarded: AtomicBool,
     /// A resident page may still have authoritative swap backing. Protected
     /// by exactly the same owner lock as residency and index membership.
     resident_swap: Owned<Option<SwapHandle>>,
@@ -171,6 +173,7 @@ impl VmPage {
                 resident_swap: Owned::new(owner, None),
                 resident: AtomicPtr::new(ptr::null_mut()),
                 executable: AtomicBool::new(false),
+                file_copy_discarded: AtomicBool::new(false),
                 mappings: IrqSpinLock::new(ReverseMappings::default()),
                 swap_reject_generation: AtomicU64::new(0),
                 write_windows: AtomicUsize::new(0),
@@ -200,6 +203,7 @@ impl VmPage {
                 resident_swap: Owned::new(owner, None),
                 resident: AtomicPtr::new(ptr::null_mut()),
                 executable: AtomicBool::new(false),
+                file_copy_discarded: AtomicBool::new(false),
                 mappings: IrqSpinLock::new(ReverseMappings::default()),
                 swap_reject_generation: AtomicU64::new(0),
                 write_windows: AtomicUsize::new(0),
@@ -209,6 +213,14 @@ impl VmPage {
             NoSleep,
         )
         .map_err(|_| Error::OutOfMemory)
+    }
+
+    pub(super) fn file_copy_discarded(&self) -> bool {
+        self.file_copy_discarded.load(Ordering::Acquire)
+    }
+
+    pub(super) fn discard_file_copy(&self) {
+        self.file_copy_discarded.store(true, Ordering::Release);
     }
 
     pub(super) fn is_executable(&self) -> bool {

@@ -1,23 +1,25 @@
 //! Mount topology and directory mutation interlock.
 //!
-//! Opens and directory creation share the gate from before path resolution
-//! through path registration. Unlink and rename hold it exclusively so retained
-//! entry paths change atomically with the backend. Mount, unmount and root
-//! replacement also hold it exclusively before resolution. A mount can therefore neither appear between a busy
-//! check and unlink/rename, nor publish a directory detached during lookup.
+//! Opens, working-directory registration, and independent creators share the
+//! gate during pathname resolution and publication. Unlink and rename take it
+//! exclusively so retained paths change together with the backend. Mount and
+//! unmount also take it exclusively before resolving their target.
 //!
-//! Lock order: this gate, namespace table, filesystem locks. The table lock is
-//! released before storage callbacks. Ordinary lookups and file I/O do not take
-//! the gate. Never recursively acquire it: a waiting writer blocks new readers.
+//! Acquire the topology gate before the mount table or backend directory locks.
+//! Release the mount table lock before invoking backend callbacks. Ordinary
+//! lookups and file I/O can run without the gate. A queued writer excludes new
+//! readers, so acquiring the gate recursively can deadlock.
 
 use crate::sys::sync::{ReadGuard, RwLock, WriteGuard};
 
 static OPERATIONS: RwLock<()> = RwLock::new(());
 
+/// Allows independent creation and open registration while excluding topology changes.
 pub(super) fn mutation() -> ReadGuard<'static, ()> {
     OPERATIONS.read()
 }
 
+/// Excludes mutations and registrations while changing the namespace topology.
 pub(super) fn topology() -> WriteGuard<'static, ()> {
     OPERATIONS.write()
 }

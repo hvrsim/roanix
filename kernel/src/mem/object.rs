@@ -12,7 +12,7 @@
 //! Third-party notices and provenance are in the repository-root `COPYING` file.
 
 use crate::mem::PageRef;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::{
     cmp,
     sync::atomic::{AtomicU64, Ordering},
@@ -23,22 +23,26 @@ use crate::mem::PAGE_SIZE;
 use super::{
     Error, IoSink, IoSource, Result, VmPage,
     index::{Index, Node},
+    metadata::NoSleep,
     owner::{Owned, OwnerLock},
-    pool::Pool,
+    pool::{Pool, Pooled},
 };
 
 static PAGE_INDEX_POOL: Pool<Node<PageRef>> = Pool::new();
+static PRIVATE_PAGE_POOL: Pool<Node<PrivateFileCopy>> = Pool::new();
 
 pub(super) fn drain_pool() {
     PAGE_INDEX_POOL.drain();
+    PRIVATE_PAGE_POOL.drain();
 }
 
 /// Pages resolved per index acquisition during bulk transfers.
 const LOOKUP_BATCH: usize = 32;
 
-/// Immutable backing store for demand-loaded objects. Implementations must
-/// initialize the entire output, zeroing holes and bytes past their EOF. They
-/// operate on kernel buffers and must not recurse into the object they back.
+/// Read-only access to the backing store for demand-loaded objects.
+/// Implementations must initialize the entire output, zeroing holes and bytes
+/// past EOF. They operate on kernel buffers and must not recurse into the
+/// object they back.
 pub trait VmPager: Send + Sync {
     /// Loads a logical byte range, or returns an error without publishing it.
     fn read(&self, offset: u64, output: &mut [u8]) -> Result<()>;
@@ -163,6 +167,73 @@ impl core::ops::Deref for ObjectPages {
     }
 }
 
+struct PrivateFileCopy {
+    index: u64,
+    page: Weak<VmPage, NoSleep>,
+}
+
+struct PrivatePages {
+    copies: Index<PrivateFileCopy>,
+    next_sweep: u64,
+}
+
+impl PrivatePages {
+    fn new() -> Self {
+        Self {
+            copies: Index::new(&PRIVATE_PAGE_POOL),
+            next_sweep: 0,
+        }
+    }
+
+    /// Reap expired entries incrementally, including on files that never shrink.
+    fn reserve(&mut self, page: &PageRef) -> Result<Pooled<Node<PrivateFileCopy>>> {
+        let next = self
+            .copies
+            .range(self.next_sweep..)
+            .next()
+            .map(|(&id, copy)| (id, copy.page.strong_count() == 0));
+        if let Some((id, expired)) = next {
+            self.next_sweep = id.wrapping_add(1);
+            if expired {
+                self.copies.remove(&id);
+            }
+        } else {
+            self.next_sweep = 0;
+        }
+        self.copies.reserve_new(page.id())
+    }
+
+    fn insert(&mut self, index: u64, page: &PageRef, node: Pooled<Node<PrivateFileCopy>>) {
+        let copy = PrivateFileCopy {
+            index,
+            page: Arc::downgrade(page),
+        };
+        self.copies.insert(page.id(), copy, Some(node));
+    }
+
+    fn discard(&mut self, first_removed: u64) {
+        let mut cursor = 0;
+        loop {
+            let Some((&id, copy)) = self.copies.range(cursor..).next() else {
+                break;
+            };
+            let retired = if copy.index >= first_removed {
+                if let Some(page) = copy.page.upgrade() {
+                    page.discard_file_copy();
+                    super::pmap::remove_all_mappings(&page);
+                }
+                true
+            } else {
+                copy.page.strong_count() == 0
+            };
+            if retired {
+                self.copies.remove(&id);
+            }
+            cursor = id + 1;
+        }
+    }
+}
+
 /// Page-cache object indexed by logical page number.
 pub struct VmObject {
     id: u64,
@@ -171,6 +242,9 @@ pub struct VmObject {
     /// Transfers drop it before faulting user memory; truncate holds it while
     /// invalidating mappings and sanitizing an already-pinned tail page.
     pages: Arc<ObjectPages>,
+    /// Private copies may have translations after leaving the file cache.
+    /// The file owner lock serializes their publication with truncation.
+    private_pages: Owned<PrivatePages>,
     account: Option<Arc<PageAccount>>,
     length: AtomicU64,
     pager: Option<Arc<dyn VmPager>>,
@@ -188,10 +262,12 @@ impl VmObject {
     }
 
     fn with_account(kind: ObjectKind, account: Option<Arc<PageAccount>>) -> Arc<Self> {
+        let pages = ObjectPages::new();
         Arc::new(Self {
             id: super::allocate_object_id(),
             kind,
-            pages: ObjectPages::new(),
+            private_pages: Owned::new(pages.owner().clone(), PrivatePages::new()),
+            pages,
             account,
             length: AtomicU64::new(0),
             pager: None,
@@ -200,10 +276,12 @@ impl VmObject {
 
     /// Creates an immutable file object without loading file contents.
     pub fn with_pager(length: u64, pager: Arc<dyn VmPager>) -> Arc<Self> {
+        let pages = ObjectPages::new();
         Arc::new(Self {
             id: super::allocate_object_id(),
             kind: ObjectKind::Vnode,
-            pages: ObjectPages::new(),
+            private_pages: Owned::new(pages.owner().clone(), PrivatePages::new()),
+            pages,
             account: None,
             length: AtomicU64::new(length),
             pager: Some(pager),
@@ -219,7 +297,7 @@ impl VmObject {
         };
         let end = self.length().div_ceil(PAGE_SIZE);
         if index >= end {
-            return Err(Error::InvalidAddress);
+            return Err(Error::FileEof);
         }
         let count = wanted.clamp(1, LOOKUP_BATCH).min((end - index) as usize);
         for next in index..index + count as u64 {
@@ -235,7 +313,7 @@ impl VmObject {
                         )?;
                         let mut pages = self.pages.lock();
                         if next >= self.length().div_ceil(PAGE_SIZE) {
-                            return Err(Error::InvalidAddress);
+                            return Err(Error::FileEof);
                         }
                         if let Some(page) = pages.get(&next) {
                             page.clone()
@@ -283,6 +361,41 @@ impl VmObject {
         self.length.load(Ordering::Acquire)
     }
 
+    /// Discards pages changed by a serialized backing-store write or truncate.
+    ///
+    /// The backend calls this before releasing its I/O lock. In-flight faults
+    /// revalidate index membership before installing a translation.
+    pub(crate) fn refresh_pager(&self, offset: u64, end: u64, length: u64) {
+        debug_assert!(self.pager.is_some());
+        let mut pages = self.pages.lock();
+        let previous = self.length();
+        let (start, end) = if previous == length {
+            (offset, end)
+        } else {
+            (
+                offset.min(previous.min(length)),
+                end.max(previous.max(length)),
+            )
+        };
+
+        if start < end {
+            let retired = pages.extract_range(start / PAGE_SIZE, end.div_ceil(PAGE_SIZE));
+
+            for page in retired.values() {
+                super::pmap::remove_all_mappings(page);
+            }
+            if length < previous {
+                self.private_pages
+                    .get_locked_mut(pages.capability_mut())
+                    .discard(length.div_ceil(PAGE_SIZE));
+            }
+
+            self.length.store(length, Ordering::Release);
+            drop(pages);
+            drop(retired);
+        }
+    }
+
     /// Returns cache length and residency statistics.
     pub fn cache_stats(&self) -> PageCacheStats {
         let mut stats = PageCacheStats {
@@ -324,28 +437,61 @@ impl VmObject {
         self.find_or_create_page(index, true)
     }
 
+    /// Rejects pages entirely beyond EOF, including for private mappings.
+    pub(super) fn check_file_page(&self, index: u64) -> Result<()> {
+        if self.kind == ObjectKind::Vnode && index >= self.length().div_ceil(PAGE_SIZE) {
+            return Err(Error::FileEof);
+        }
+        Ok(())
+    }
+
     /// Validates object identity and publishes the PTE while truncation is
     /// excluded. The fault must pin the page before taking this index lock,
     /// so installation cannot perform I/O or reclaim behind the truncate gate.
     pub(super) fn with_fault(
         &self,
         index: u64,
-        page: &PageRef,
+        backing_page: Option<&PageRef>,
+        private_source: Option<&PageRef>,
+        new_private_page: Option<&PageRef>,
         install: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        let pages = self.pages.lock();
-        if self.kind == ObjectKind::Vnode
-            && index >= self.length.load(Ordering::Acquire).div_ceil(PAGE_SIZE)
-        {
-            return Err(Error::InvalidAddress);
-        }
-        if !pages
-            .get(&index)
-            .is_some_and(|current| Arc::ptr_eq(current, page))
+        let mut pages = self.pages.lock();
+        self.check_file_page(index)?;
+        if backing_page.is_some_and(|page| !same_page(pages.get(&index), Some(page)))
+            || private_source.is_some_and(|page| page.file_copy_discarded())
         {
             return Err(Error::NotMapped);
         }
-        install()
+
+        if let Some(page) = new_private_page.filter(|_| self.kind == ObjectKind::Vnode) {
+            let copies = self.private_pages.get_locked_mut(pages.capability_mut());
+            let node = copies.reserve(page)?;
+            install()?;
+            copies.insert(index, page, node);
+        } else {
+            install()?;
+        }
+        Ok(())
+    }
+
+    /// Tracks an eager fork copy of a wired private page, if it survived a shrink.
+    pub(super) fn track_fork_copy(
+        &self,
+        index: u64,
+        source: &PageRef,
+        copy: &PageRef,
+    ) -> Result<bool> {
+        if self.kind != ObjectKind::Vnode {
+            return Ok(true);
+        }
+        let mut copies = self.private_pages.lock();
+        if source.file_copy_discarded() {
+            return Ok(false);
+        }
+        let node = copies.reserve(copy)?;
+        copies.insert(index, copy, node);
+        Ok(true)
     }
 
     /// The locked pager lookup used for neighbors. Busy/nonresident pages are
@@ -560,6 +706,9 @@ impl VmObject {
                     continue;
                 }
             }
+            self.private_pages
+                .get_locked_mut(pages.capability_mut())
+                .discard(first_removed);
             self.length.store(size, Ordering::Release);
             let removed = pages.split_off(&first_removed);
             let count = removed.len() as u64;
@@ -609,11 +758,8 @@ impl VmObject {
 
     fn find_or_create_page(&self, index: u64, check_length: bool) -> Result<PageRef> {
         let validate = || {
-            if check_length
-                && self.kind == ObjectKind::Vnode
-                && index >= self.length.load(Ordering::Acquire).div_ceil(PAGE_SIZE)
-            {
-                Err(Error::InvalidAddress)
+            if check_length {
+                self.check_file_page(index)
             } else {
                 Ok(())
             }

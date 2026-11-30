@@ -520,6 +520,20 @@ pub mod raw {
         pub terminal_state: Option<unsafe extern "C" fn(*mut c_void, *mut TerminalState) -> i32>,
     }
 
+    /// Optional hardware identity published by the block layer.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct BlockIdentity {
+        /// Hardware serial number, padded with spaces or NUL bytes.
+        pub serial: [u8; 20],
+        /// Hardware model, padded with spaces or NUL bytes.
+        pub model: [u8; 40],
+        /// Hardware firmware revision, padded with spaces or NUL bytes.
+        pub firmware_rev: [u8; 8],
+        /// Hardware namespace number. Zero indicates no namespace identifier.
+        pub namespace_id: u32,
+    }
+
     /// Logical-block callbacks supplied by a hardware driver.
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -2517,6 +2531,16 @@ pub struct BlockRegistration(Option<NonNull<raw::BlockDevice>>);
 // callback context, while the kernel serializes registration lifetime.
 unsafe impl Send for BlockRegistration {}
 
+/// Block registration table with its optional hardware identity appended.
+#[repr(C)]
+struct BlockOpsWithIdentity {
+    operations: raw::BlockOps,
+    identity: raw::BlockIdentity,
+}
+
+const _: () =
+    assert!(core::mem::offset_of!(BlockOpsWithIdentity, identity) == raw::BLOCK_OPS_SIZE as usize);
+
 impl BlockRegistration {
     /// Registers logical-block callbacks with the kernel block layer.
     ///
@@ -2524,6 +2548,40 @@ impl BlockRegistration {
     /// Callback targets and `operations.context` must remain valid until this
     /// receipt has been unregistered.
     pub unsafe fn register(name: &CStr, operations: &raw::BlockOps) -> Result<Self> {
+        let operations = raw::BlockOps {
+            size: operations.size.min(raw::BLOCK_OPS_SIZE),
+            ..*operations
+        };
+
+        // SAFETY: the base table is readable and the caller retains the callbacks.
+        unsafe { Self::register_table(name, &raw const operations) }
+    }
+
+    /// Registers block callbacks and hardware identity in one publication.
+    ///
+    /// # Safety
+    /// Callback targets and `operations.context` must remain valid until this
+    /// receipt has been unregistered.
+    pub unsafe fn register_with_identity(
+        name: &CStr,
+        operations: &raw::BlockOps,
+        identity: raw::BlockIdentity,
+    ) -> Result<Self> {
+        let table = BlockOpsWithIdentity {
+            operations: raw::BlockOps {
+                size: core::mem::size_of::<BlockOpsWithIdentity>() as u32,
+                ..*operations
+            },
+            identity,
+        };
+
+        // SAFETY: the pointer covers the complete table, including the ABI
+        // extension that the kernel copies before returning.
+        unsafe { Self::register_table(name, (&raw const table).cast()) }
+    }
+
+    /// Registers a table whose declared extent is readable for the call.
+    unsafe fn register_table(name: &CStr, operations: *const raw::BlockOps) -> Result<Self> {
         let mut device = ptr::null();
 
         // SAFETY: upheld by this method's contract. Both input records remain

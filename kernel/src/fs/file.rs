@@ -1,9 +1,13 @@
 //! Open file descriptions and shared seek offsets.
+//!
+//! Duplicated descriptors share one description and its cursor. Stream
+//! descriptions use separate read and write locks because either direction can
+//! block. Readiness checks use a published cursor snapshot for streams.
 
 use crate::sys::event::EventSource;
 
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use bitflags::bitflags;
 
@@ -67,8 +71,13 @@ pub struct OpenFile {
     flags: AtomicU32,
     file_context: Option<usize>,
     offset: FileOffset,
+    /// Descriptor slots and in-flight lock syscalls. Readiness watches retain
+    /// the vnode and context but do not keep its advisory locks alive.
+    lock_handles: AtomicUsize,
 }
 
+/// Cursor storage selected by vnode kind. Stream reads and writes can block
+/// independently, and polling observes the read cursor without waiting for I/O.
 enum FileOffset {
     Seekable(Mutex<u64>),
     Stream {
@@ -79,6 +88,7 @@ enum FileOffset {
 }
 
 impl FileOffset {
+    /// Selects shared or independent cursors and sets their starting position.
     fn new(kind: VnodeKind, initial: u64) -> Self {
         if matches!(
             kind,
@@ -94,18 +104,21 @@ impl FileOffset {
         }
     }
 
+    /// Returns the cursor serialized by sequential reads.
     fn read(&self) -> &Mutex<u64> {
         match self {
             Self::Seekable(offset) | Self::Stream { read: offset, .. } => offset,
         }
     }
 
+    /// Returns the cursor serialized by sequential writes.
     fn write(&self) -> &Mutex<u64> {
         match self {
             Self::Seekable(offset) | Self::Stream { write: offset, .. } => offset,
         }
     }
 
+    /// Returns the shared cursor when the vnode permits seeking.
     fn seekable(&self) -> Option<&Mutex<u64>> {
         match self {
             Self::Seekable(offset) => Some(offset),
@@ -113,12 +126,14 @@ impl FileOffset {
         }
     }
 
+    /// Publishes the stream read cursor after successful I/O.
     fn publish_read(&self, offset: u64) {
         if let Self::Stream { read_snapshot, .. } = self {
             read_snapshot.store(offset, Ordering::Release);
         }
     }
 
+    /// Returns the current read position without waiting for a stream read.
     fn poll_offset(&self) -> u64 {
         match self {
             Self::Seekable(offset) => *offset.lock(),
@@ -128,6 +143,8 @@ impl FileOffset {
 }
 
 impl OpenFile {
+    /// Opens the backend and initializes the shared description. A path-only
+    /// open skips backend callbacks. Failure after opening closes the context.
     pub(crate) fn new(anchor: PathAnchor, flags: OpenFlags) -> Result<FileRef> {
         if flags.contains(OpenFlags::PATH) {
             return Ok(Arc::new(Self {
@@ -135,10 +152,13 @@ impl OpenFile {
                 offset: FileOffset::new(VnodeKind::Regular, 0),
                 flags: AtomicU32::new(flags.bits()),
                 file_context: None,
+                lock_handles: AtomicUsize::new(0),
             }));
         }
+
         let vnode = anchor.vnode();
         let file_context = vnode.open(flags.bits())?;
+
         // Truncation happens only once the filesystem has accepted the open, so
         // a rejected open never destroys file contents.
         let prepared = if flags.contains(OpenFlags::TRUNCATE) && vnode.kind() == VnodeKind::Regular
@@ -147,6 +167,7 @@ impl OpenFile {
         } else {
             Ok(())
         };
+
         let offset = match prepared.and_then(|()| vnode.initial_offset(file_context, flags.bits()))
         {
             Ok(offset) => offset,
@@ -155,12 +176,15 @@ impl OpenFile {
                 return Err(error);
             }
         };
+
         let kind = vnode.kind();
+
         Ok(Arc::new(Self {
             anchor,
             offset: FileOffset::new(kind, offset),
             flags: AtomicU32::new(flags.bits()),
             file_context: Some(file_context),
+            lock_handles: AtomicUsize::new(0),
         }))
     }
 
@@ -169,6 +193,7 @@ impl OpenFile {
         self.file_context.is_none()
     }
 
+    /// Requires a description that was opened for I/O.
     fn io_context(&self) -> Result<usize> {
         self.file_context.ok_or(Error::BadFileDescriptor)
     }
@@ -204,25 +229,31 @@ impl OpenFile {
     /// Reads from and advances the shared offset.
     pub fn read(&self, sink: &mut IoSink<'_>) -> Result<usize> {
         let flags = self.flags();
+
         if !flags.contains(OpenFlags::READ) {
             return Err(Error::BadFileDescriptor);
         }
+
         let mut offset = self.offset.read().lock();
         let read =
             self.vnode()
                 .read_at_with_flags(self.io_context()?, *offset, sink, flags.bits())?;
         *offset = offset.checked_add(read as u64).ok_or(Error::FileTooLarge)?;
         self.offset.publish_read(*offset);
+
         Ok(read)
     }
 
     /// Writes to and advances the shared offset.
     pub fn write(&self, source: &IoSource<'_>) -> Result<usize> {
         let flags = self.flags();
+
         if !flags.contains(OpenFlags::WRITE) {
             return Err(Error::BadFileDescriptor);
         }
+
         let mut offset = self.offset.write().lock();
+
         if flags.contains(OpenFlags::APPEND) && self.vnode().kind() == VnodeKind::Regular {
             let (written, new_offset) = self.vnode().append(source)?;
             *offset = new_offset;
@@ -241,45 +272,56 @@ impl OpenFile {
     /// Reads without changing the shared offset.
     pub fn read_at(&self, offset: u64, sink: &mut IoSink<'_>) -> Result<usize> {
         let flags = self.flags();
+
         if !flags.contains(OpenFlags::READ) {
             return Err(Error::BadFileDescriptor);
         }
+
         self.vnode()
             .read_at_with_flags(self.io_context()?, offset, sink, flags.bits())
-    }
-
-    /// Writes without changing the shared offset.
-    pub fn write_at(&self, offset: u64, source: &IoSource<'_>) -> Result<usize> {
-        if !self.flags().contains(OpenFlags::WRITE) {
-            return Err(Error::BadFileDescriptor);
-        }
-        self.vnode().write_at(offset, source)
     }
 
     /// Changes and returns the shared offset.
     pub fn seek(&self, from: SeekFrom) -> Result<u64> {
         self.io_context()?;
         let mut offset = self.offset.seekable().ok_or(Error::IllegalSeek)?.lock();
-        let base = match from {
-            SeekFrom::Start(value) => {
-                *offset = value;
-                return Ok(value);
-            }
-            SeekFrom::Current(_) => *offset,
-            SeekFrom::End(_) => self.vnode().getattr()?.size,
-        };
-        let displacement = match from {
-            SeekFrom::Current(value) | SeekFrom::End(value) => value,
-            SeekFrom::Start(_) => unreachable!(),
-        };
-        let next = if displacement >= 0 {
-            base.checked_add(displacement as u64)
-        } else {
-            base.checked_sub(displacement.unsigned_abs())
+        let next = match from {
+            SeekFrom::Start(value) => Some(value),
+            SeekFrom::Current(displacement) => offset.checked_add_signed(displacement),
+            SeekFrom::End(displacement) => self
+                .vnode()
+                .getattr()?
+                .size
+                .checked_add_signed(displacement),
         }
+        .filter(|offset| *offset <= i64::MAX as u64)
         .ok_or(Error::InvalidArgument)?;
         *offset = next;
+
         Ok(next)
+    }
+
+    /// Retains the advisory lifetime for a descriptor or a lock syscall.
+    pub(crate) fn retain_lock_handle(&self) {
+        self.lock_handles.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Releases BSD and OFD locks when the last owner disappears.
+    pub(crate) fn release_lock_handle(&self) {
+        let previous = self.lock_handles.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(previous > 0);
+
+        if previous == 1 && !self.is_path() {
+            super::advisory::close_description(self);
+        }
+    }
+
+    /// Reads the current seek position without changing it.
+    pub(super) fn current_offset(&self) -> Result<u64> {
+        self.offset
+            .seekable()
+            .map(|offset| *offset.lock())
+            .ok_or(Error::IllegalSeek)
     }
 
     /// Returns current vnode metadata.
@@ -292,6 +334,7 @@ impl OpenFile {
         let Some(context) = self.file_context else {
             return Ok(PollEvents::NVAL);
         };
+
         let offset = self.offset.poll_offset();
         self.vnode()
             .poll_with_flags(context, offset, events, self.flags().bits())
@@ -306,13 +349,17 @@ impl OpenFile {
         let Some(context) = self.file_context else {
             return true;
         };
+
         let flags = self.flags();
+
         if !flags.contains(OpenFlags::READ) {
             events.remove(PollEvents::IN | PollEvents::RDNORM);
         }
+
         if !flags.contains(OpenFlags::WRITE) {
             events.remove(PollEvents::OUT | PollEvents::WRNORM);
         }
+
         self.vnode().poll_events(context, events, output)
     }
 
@@ -346,19 +393,39 @@ impl OpenFile {
 
     /// Reads a directory batch using the shared offset as the directory cookie.
     pub fn readdir(&self, maximum: usize) -> Result<Vec<DirEntry>> {
-        self.io_context()?;
+        self.read_directory(maximum, core::convert::identity, Ok)
+    }
+
+    /// Delivers a directory batch before committing the shared directory cookie.
+    pub(super) fn read_directory<T, E>(
+        &self,
+        maximum: usize,
+        map_error: impl Fn(Error) -> E,
+        deliver: impl FnOnce(Vec<DirEntry>) -> core::result::Result<T, E>,
+    ) -> core::result::Result<T, E> {
+        self.io_context().map_err(&map_error)?;
+
         if self.vnode().kind() != VnodeKind::Directory {
-            return Err(Error::NotDirectory);
+            return Err(map_error(Error::NotDirectory));
         }
-        let mut cursor = self.offset.seekable().ok_or(Error::IllegalSeek)?.lock();
-        let (entries, next) = self.vnode().readdir(*cursor, maximum)?;
+
+        let offset = self
+            .offset
+            .seekable()
+            .ok_or_else(|| map_error(Error::IllegalSeek))?;
+        let mut cursor = offset.lock();
+        let (entries, next) = self.vnode().readdir(*cursor, maximum).map_err(map_error)?;
+        let result = deliver(entries)?;
         *cursor = next;
-        Ok(entries)
+
+        Ok(result)
     }
 }
 
 impl Drop for OpenFile {
+    /// Closes the backend context when the final description reference goes away.
     fn drop(&mut self) {
+        debug_assert_eq!(*self.lock_handles.get_mut(), 0);
         if let Some(context) = self.file_context {
             self.vnode()
                 .close(context, self.flags.load(Ordering::Relaxed));

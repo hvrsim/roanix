@@ -681,7 +681,7 @@ new file mode 100644
 index 0000000..3529029
 --- /dev/null
 +++ mlibc-workdir/sysdeps/roanix/generic/sysdeps.cpp
-@@ -0,0 +1,1788 @@
+@@ -0,0 +1,1811 @@
 +#include <dirent.h>
 +#include <errno.h>
 +#include <fcntl.h>
@@ -1018,6 +1018,10 @@ index 0000000..3529029
 +        ROANIX_SYS_FILE_DUP2, fd, newfd, flags));
 +}
 +
++int Sysdeps<Flock>::operator()(int fd, int operation) {
++    return syscall_error(roanix_syscall2(ROANIX_SYS_FILE_FLOCK, fd, operation));
++}
++
 +int Sysdeps<Fcntl>::operator()(int fd, int request, va_list args, int *result_out) {
 +    long argument = 0;
 +    switch (request) {
@@ -1026,6 +1030,18 @@ index 0000000..3529029
 +        case F_SETFD:
 +        case F_SETFL:
 +            argument = va_arg(args, int);
++            break;
++        case F_GETLK:
++        case F_SETLK:
++        case F_SETLKW:
++        case F_OFD_GETLK:
++        case F_OFD_SETLK:
++        case F_OFD_SETLKW:
++            static_assert(sizeof(struct flock) == 32);
++            static_assert(offsetof(struct flock, l_start) == 8);
++            static_assert(offsetof(struct flock, l_len) == 16);
++            static_assert(offsetof(struct flock, l_pid) == 24);
++            argument = as_word(va_arg(args, struct flock *));
 +            break;
 +        default:
 +            break;
@@ -2034,8 +2050,8 @@ index 0000000..3529029
 +}
 +
 +int Sysdeps<Fchmod>::operator()(int fd, mode_t mode) {
-+    return syscall_error(roanix_syscall2(
-+        ROANIX_SYS_FILE_FCHMOD, fd, mode));
++    return syscall_error(roanix_syscall4(
++        ROANIX_SYS_FILE_FCHMODAT, fd, 0, mode, 0));
 +}
 +
 +int Sysdeps<Chmod>::operator()(const char *path, mode_t mode) {
@@ -2044,6 +2060,8 @@ index 0000000..3529029
 +
 +int Sysdeps<Fchmodat>::operator()(
 +        int dirfd, const char *path, mode_t mode, int flags) {
++    if (!path && !flags)
++        return EFAULT;
 +    return syscall_error(roanix_syscall4(
 +        ROANIX_SYS_FILE_FCHMODAT, dirfd, as_word(path), mode, flags));
 +}
@@ -2313,6 +2331,11 @@ index 0000000..3529029
 +    return syscall_error(roanix_syscall2(ROANIX_SYS_SYSTEM_GETCPU, as_word(cpu), 0));
 +}
 +
++int Sysdeps<Ftruncate>::operator()(int fd, size_t length) {
++    return syscall_error(roanix_syscall2(
++        ROANIX_SYS_FILE_FTRUNCATE, fd, length));
++}
++
 +int Sysdeps<Utimensat>::operator()(
 +        int dirfd, const char *path, const struct timespec times[2], int flags) {
 +    static_assert(sizeof(struct timespec) == 16);
@@ -2559,7 +2582,7 @@ new file mode 100644
 index 0000000..bb243ff
 --- /dev/null
 +++ mlibc-workdir/sysdeps/roanix/include/mlibc/sysdeps.hpp
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,193 @@
 +#pragma once
 +
 +#include <mlibc/sysdep-signatures.hpp>
@@ -2605,6 +2628,8 @@ index 0000000..bb243ff
 +    Dup,
 +    Dup2,
 +    Fcntl,
++    Flock,
++    Ftruncate,
 +    Fadvise,
 +    Fork,
 +    Execve,
@@ -2793,7 +2818,7 @@ new file mode 100644
 index 0000000..c2ca371
 --- /dev/null
 +++ mlibc-workdir/sysdeps/roanix/include/roanix/syscall.h
-@@ -0,0 +1,331 @@
+@@ -0,0 +1,323 @@
 +#ifndef ROANIX_SYSCALL_H
 +#define ROANIX_SYSCALL_H
 +
@@ -2804,8 +2829,7 @@ index 0000000..c2ca371
 +    ROANIX_SYS_THREAD_SET_POINTER,
 +    ROANIX_SYS_FUTEX_WAIT,
 +    ROANIX_SYS_FUTEX_WAKE,
-+    ROANIX_SYS_FILE_OPEN,
-+    ROANIX_SYS_FILE_CLOSE,
++    ROANIX_SYS_FILE_CLOSE = 5,
 +    ROANIX_SYS_FILE_READ,
 +    ROANIX_SYS_FILE_WRITE,
 +    ROANIX_SYS_FILE_SEEK,
@@ -2827,20 +2851,12 @@ index 0000000..c2ca371
 +    ROANIX_SYS_PROCESS_KILL,
 +    ROANIX_SYS_FILE_CHDIR,
 +    ROANIX_SYS_FILE_GETCWD,
-+    ROANIX_SYS_FILE_ACCESS,
-+    ROANIX_SYS_FILE_STAT,
-+    ROANIX_SYS_FILE_FSTAT,
-+    ROANIX_SYS_FILE_FCNTL,
++    ROANIX_SYS_FILE_FCNTL = 30,
 +    ROANIX_SYS_FILE_PIPE,
 +    ROANIX_SYS_FILE_READDIR,
-+    ROANIX_SYS_FILE_READLINK,
-+    ROANIX_SYS_FILE_UNLINK,
-+    ROANIX_SYS_CLOCK_SLEEP,
-+    ROANIX_SYS_FILE_MKDIR,
-+    ROANIX_SYS_PROCESS_GETTID,
-+    ROANIX_SYS_FILE_FCHMOD,
-+    ROANIX_SYS_FILE_RENAME,
-+    ROANIX_SYS_FILE_POLL,
++    ROANIX_SYS_CLOCK_SLEEP = 35,
++    ROANIX_SYS_PROCESS_GETTID = 37,
++    ROANIX_SYS_FILE_POLL = 40,
 +    ROANIX_SYS_SYSTEM_UNAME,
 +    ROANIX_SYS_SIGNAL_ACTION,
 +    ROANIX_SYS_SIGNAL_MASK,
@@ -2919,9 +2935,10 @@ index 0000000..c2ca371
 +    ROANIX_SYS_PROCESS_SET_RES_IDS,
 +    ROANIX_SYS_PROCESS_GETGROUPS,
 +    ROANIX_SYS_PROCESS_SETGROUPS,
-+    ROANIX_SYS_FILE_FCHOWN,
-+    ROANIX_SYS_FILE_FCHOWNAT,
++    ROANIX_SYS_FILE_FCHOWNAT = 120,
 +    ROANIX_SYS_PROCESS_SET_RE_IDS,
++    ROANIX_SYS_FILE_FLOCK,
++    ROANIX_SYS_FILE_FTRUNCATE,
 +};
 +
 +enum {

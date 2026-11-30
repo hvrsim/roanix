@@ -1,661 +1,1110 @@
-//! Read-only FAT32/VFAT filesystem driver.
+//! FAT32 VFS adapter.
 //!
-//! FAT is decoded from byte slices, never packed structures. The mount owns a
-//! block claim, validates every cluster transition, and caches active vnodes by
-//! their physical directory-entry address. VFAT long names are checksum-checked
-//! and decoded as UTF-16; malformed chains fall back to their 8.3 alias.
+//! The FAT core manages allocation, FAT mirroring and long names. Each
+//! volume has a sleepable lock covering its storage cursor and live vnode
+//! identities. Vnodes use mount-local identities that survive rename.
 
 use alloc::{
     boxed::Box,
-    collections::BTreeSet,
+    collections::BTreeMap,
+    format,
     string::String,
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{any::Any, char};
+use core::{
+    any::Any,
+    str,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+use fatfs::{Date, DateTime, IoBase, Read, Seek, SeekFrom, Time, TimeProvider, Write};
 
 use crate::{
     device::block::{BlockClaim, BlockDevice},
-    mem::{self, VmObject, VmPager},
-    sys::sync::{Mutex, Once},
+    mem::{IoSink, IoSource, VmObject},
+    sys::{
+        clock,
+        sync::{Mutex, Once},
+    },
 };
 
 use super::{
     Error, Result,
+    io::{MappedFile, MappedPager, staged_read, staged_write, zeroed},
     vnode::{
         CreateKind, DirEntry, FileSystem, FilesystemId, NodeId, Permissions, SetAttr, StatFs,
         Vnode, VnodeAttr, VnodeCache, VnodeKey, VnodeKind, VnodeOps,
     },
 };
 
-const FAT32_NAME: &str = "fat32";
-const ATTR_DIRECTORY: u8 = 0x10;
-const ATTR_VOLUME_ID: u8 = 0x08;
-const ATTR_LONG_NAME: u8 = 0x0f;
-const FAT_ENTRY_MASK: u32 = 0x0fff_ffff;
-const FAT_BAD_CLUSTER: u32 = 0x0fff_fff7;
-const FAT_END_MIN: u32 = 0x0fff_fff8;
-const ROOT_NODE: u64 = 1;
-const DIRECTORY_CURSOR_BASE: u64 = 2;
+/// Mount-local number assigned to the FAT32 root directory.
+const ROOT: u64 = 1;
 
-struct Geometry {
-    bytes_per_cluster: u32,
-    fat_offset: u64,
-    fat_bytes: u64,
-    data_offset: u64,
-    total_bytes: u64,
-    cluster_count: u32,
-    root_cluster: u32,
-    active_fat: u8,
-    fs_info_offset: Option<u64>,
-    free_clusters: Option<u32>,
+/// Byte-oriented disk I/O and position used by the FAT implementation.
+struct Disk {
+    storage: Arc<VolumeStorage>,
+    position: u64,
+    cached_sector: Option<u64>,
+    sector: Vec<u8>,
 }
 
-/// One mounted FAT32 volume.
-pub struct Fat32 {
-    id: FilesystemId,
-    volume: Arc<FatVolume>,
-    root: Once<Vnode>,
-    cache: VnodeCache,
-    objects: super::cache::ObjectCache,
-}
-
-struct FatVolume {
+struct VolumeStorage {
     claim: BlockClaim,
-    geometry: Geometry,
-    metadata: Arc<VmObject>,
+    /// fatfs can cache a corrected FSInfo sector even on a read-only mount.
+    /// Discard this advisory update during teardown of that mount.
+    discard_unmount_writes: AtomicBool,
 }
 
-struct FatNode {
-    filesystem: Weak<Fat32>,
-    kind: VnodeKind,
-    first_cluster: u32,
-    size: u64,
-    entry_offset: Option<u64>,
-    parent: Option<Vnode>,
-}
-
-#[derive(Clone)]
-struct Record {
-    name: Arc<[u8]>,
-    first_cluster: u32,
-    size: u64,
-    attributes: u8,
-    entry_offset: u64,
-    /// Logical byte position after the short entry, including its LFN slots.
-    next_offset: u64,
-}
-
-impl Record {
-    fn key(&self, filesystem: FilesystemId) -> VnodeKey {
-        // Division by a 32-byte slot leaves room for the two reserved IDs.
-        VnodeKey {
-            filesystem,
-            node: NodeId::new(self.entry_offset / 32 + 2),
-        }
+impl fatfs::IoError for Error {
+    /// Reports whether a failed transfer can be retried immediately.
+    fn is_interrupted(&self) -> bool {
+        *self == Self::Interrupted
     }
 
-    fn kind(&self) -> VnodeKind {
-        if self.attributes & ATTR_DIRECTORY != 0 {
-            VnodeKind::Directory
-        } else {
-            VnodeKind::Regular
-        }
+    /// Reports a short metadata read as an I/O failure.
+    fn new_unexpected_eof_error() -> Self {
+        Self::Io
+    }
+
+    /// Reports a write that made no progress as an I/O failure.
+    fn new_write_zero_error() -> Self {
+        Self::Io
     }
 }
 
-#[derive(Default)]
-struct ClusterChain {
-    clusters: Vec<u32>,
-    seen: BTreeSet<u32>,
+impl IoBase for Disk {
+    type Error = Error;
 }
 
-struct FatPager {
-    volume: Arc<FatVolume>,
-    first_cluster: u32,
-    size: u64,
-    chain: Mutex<ClusterChain>,
-}
+impl Read for Disk {
+    /// Reads bytes at the core's current position.
+    fn read(&mut self, bytes: &mut [u8]) -> Result<usize> {
+        let device = self.storage.claim.device();
+        if bytes.is_empty() || self.position == device.size_bytes() {
+            return Ok(0);
+        }
 
-impl VmPager for FatPager {
-    fn read(&self, offset: u64, output: &mut [u8]) -> mem::Result<()> {
-        self.read_file(offset, output)
-            .map_err(super::io::pager_error)
-    }
-}
-
-impl FatPager {
-    fn read_file(&self, offset: u64, output: &mut [u8]) -> Result<()> {
-        let length = output
-            .len()
-            .min(usize::try_from(self.size.saturating_sub(offset)).unwrap_or(usize::MAX));
-        output[length..].fill(0);
-        if length == 0 {
-            return Ok(());
-        }
-        let fs = &self.volume;
-        let cluster_bytes = u64::from(fs.geometry.bytes_per_cluster);
-        let end = (offset + length as u64).div_ceil(cluster_bytes);
-        if end > u64::from(fs.geometry.cluster_count) {
-            return Err(Error::Io);
-        }
-        // Persist the index across reads and page faults. Metadata I/O may
-        // sleep here, but no user windows or VM page-index locks are held.
-        let mut chain = self.chain.lock();
-        let additional = (end as usize).saturating_sub(chain.clusters.len());
-        chain
-            .clusters
-            .try_reserve(additional)
-            .map_err(|_| Error::OutOfMemory)?;
-        while chain.clusters.len() < end as usize {
-            let next = match chain.clusters.last() {
-                Some(&last) => fs.next_cluster(last)?.ok_or(Error::Io)?,
-                None => self.first_cluster,
-            };
-            fs.validate_cluster(next)?;
-            if !chain.seen.insert(next) {
-                return Err(Error::Io);
-            }
-            chain.clusters.push(next);
-        }
-        let first = (offset / cluster_bytes) as usize;
-        let mut runs = Vec::<(u64, usize)>::new();
-        runs.try_reserve(end as usize - first)
-            .map_err(|_| Error::OutOfMemory)?;
-        let mut remaining = length;
-        let mut within = (offset % cluster_bytes) as usize;
-        for &cluster in &chain.clusters[first..end as usize] {
-            let at = fs.cluster_offset(cluster)? + within as u64;
-            let take = remaining.min(cluster_bytes as usize - within);
-            if let Some((start, count)) = runs.last_mut()
-                && *start + *count as u64 == at
-            {
-                *count += take;
-            } else {
-                runs.push((at, take));
-            }
-            remaining -= take;
-            within = 0;
-        }
-        drop(chain);
-        let mut done = 0;
-        for (at, count) in runs {
-            if fs
-                .device()
-                .read_bytes(at, &mut output[done..done + count])
+        let sector_size = self.sector.len() as u64;
+        let leading = (self.position % sector_size) as usize;
+        let read = if leading == 0 && bytes.len() >= self.sector.len() {
+            device
+                .read_bytes(self.position, bytes)
                 .map_err(Error::from)?
-                != count
-            {
-                return Err(Error::Io);
+        } else {
+            // FAT allocation scans read consecutive small entries from the same sector.
+            let sector = self.position / sector_size;
+            if self.cached_sector != Some(sector) {
+                self.cached_sector = None;
+                device
+                    .read_blocks(sector, 1, &mut self.sector)
+                    .map_err(Error::from)?;
+                self.cached_sector = Some(sector);
             }
-            done += count;
-        }
-        Ok(())
+            let count = bytes.len().min(self.sector.len() - leading);
+            bytes[..count].copy_from_slice(&self.sector[leading..leading + count]);
+            count
+        };
+        self.position += read as u64;
+        Ok(read)
     }
 }
 
-impl FatVolume {
-    fn device(&self) -> &Arc<BlockDevice> {
-        self.claim.device()
+impl Write for Disk {
+    /// Writes bytes under the exclusive range lease.
+    fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+        self.cached_sector = None;
+        let written = if self.storage.discard_unmount_writes.load(Ordering::Relaxed) {
+            bytes.len()
+        } else {
+            self.storage
+                .claim
+                .write_bytes(self.position, bytes)
+                .map_err(Error::from)?
+        };
+        self.position += written as u64;
+        Ok(written)
     }
 
-    fn validate_cluster(&self, cluster: u32) -> Result<()> {
-        if cluster < 2 || cluster >= self.geometry.cluster_count.saturating_add(2) {
-            Err(Error::Io)
+    /// Flushes pending writes to the device.
+    fn flush(&mut self) -> Result<()> {
+        if self.storage.claim.writable() {
+            self.storage.claim.device().flush().map_err(Error::from)
         } else {
             Ok(())
         }
     }
+}
 
-    fn cluster_offset(&self, cluster: u32) -> Result<u64> {
-        self.validate_cluster(cluster)?;
-        self.geometry
-            .data_offset
-            .checked_add(u64::from(cluster - 2) * u64::from(self.geometry.bytes_per_cluster))
-            .filter(|offset| *offset < self.geometry.total_bytes)
-            .ok_or(Error::Io)
-    }
+impl Seek for Disk {
+    /// Updates the disk byte position within the claimed device.
+    fn seek(&mut self, origin: SeekFrom) -> Result<u64> {
+        let size = self.storage.claim.device().size_bytes();
+        let position = match origin {
+            SeekFrom::Start(position) => Some(position),
+            SeekFrom::Current(displacement) => self.position.checked_add_signed(displacement),
+            SeekFrom::End(displacement) => size.checked_add_signed(displacement),
+        }
+        .filter(|position| *position <= size)
+        .ok_or(Error::Io)?;
 
-    fn fat_entry(&self, cluster: u32) -> Result<u32> {
-        self.validate_cluster(cluster)?;
-        let fat = self
-            .geometry
-            .fat_offset
-            .checked_add(u64::from(self.geometry.active_fat) * self.geometry.fat_bytes)
-            .ok_or(Error::Io)?;
-        let offset = fat
-            .checked_add(u64::from(cluster) * 4)
-            .filter(|offset| *offset + 4 <= fat + self.geometry.fat_bytes)
-            .ok_or(Error::Io)?;
-        let mut bytes = [0u8; 4];
-        if self
-            .metadata
-            .read_at(offset, &mut bytes)
-            .map_err(Error::from)?
-            != 4
-        {
-            return Err(Error::Io);
-        }
-        Ok(u32::from_le_bytes(bytes) & FAT_ENTRY_MASK)
-    }
-
-    fn next_cluster(&self, cluster: u32) -> Result<Option<u32>> {
-        let next = self.fat_entry(cluster)?;
-        if next >= FAT_END_MIN {
-            return Ok(None);
-        }
-        if next == 0 || next == 1 || next == FAT_BAD_CLUSTER {
-            return Err(Error::Io);
-        }
-        self.validate_cluster(next)?;
-        Ok(Some(next))
+        self.position = position;
+        Ok(position)
     }
 }
 
+/// FAT timestamps use kernel realtime interpreted as UTC.
+#[derive(Debug)]
+struct WallClock;
+
+impl TimeProvider for WallClock {
+    /// Returns the current day for FAT access timestamps.
+    fn get_current_date(&self) -> Date {
+        self.get_current_date_time().date
+    }
+
+    /// Returns the kernel time clamped to the DOS format's date range.
+    fn get_current_date_time(&self) -> DateTime {
+        timestamp(i64::try_from(clock::realtime_ns()).unwrap_or(i64::MAX))
+    }
+}
+
+/// Mounted FAT core using the kernel block adapter.
+type Core = fatfs::FileSystem<Disk, WallClock>;
+
+/// A borrowed FAT directory stream which stays inside the volume lock.
+type Directory<'volume> = fatfs::Dir<'volume, Disk, WallClock, fatfs::LossyOemCpConverter>;
+
+/// A borrowed FAT file stream which stays inside the volume lock.
+type File<'volume> = fatfs::File<'volume, Disk, WallClock, fatfs::LossyOemCpConverter>;
+
+/// A borrowed FAT directory entry, including its canonical and short names.
+type Entry<'volume> = fatfs::DirEntry<'volume, Disk, WallClock, fatfs::LossyOemCpConverter>;
+
+/// One FAT32 mount and its weak active vnode cache.
+pub(super) struct Fat32 {
+    id: FilesystemId,
+    state: Mutex<Volume>,
+    root: Once<Vnode>,
+    nodes: VnodeCache,
+    storage: Arc<VolumeStorage>,
+}
+
+/// The disk filesystem and its mount-local mapping from names to identities.
+struct Volume {
+    core: Option<Core>,
+    identities: Identities,
+}
+
+/// Stable identity for each recognized canonical name below a directory.
+#[derive(Default)]
+struct Identities {
+    directories: BTreeMap<u64, BTreeMap<String, u64>>,
+    last: u64,
+}
+
+impl Identities {
+    /// Gets the identity of a record or assigns a fresh identity on first lookup.
+    fn number(&mut self, parent: u64, name: &str) -> Result<u64> {
+        let children = self.directories.entry(parent).or_default();
+
+        if let Some(&number) = children.get(name) {
+            return Ok(number);
+        }
+
+        self.last = self.last.checked_add(1).ok_or(Error::NoSpace)?;
+        children.insert(String::from(name), self.last);
+        Ok(self.last)
+    }
+
+    /// Removes a withdrawn directory entry and any empty child index.
+    fn remove(&mut self, parent: u64, name: &str, number: u64) {
+        if let Some(children) = self.directories.get_mut(&parent) {
+            children.remove(name);
+        }
+        self.directories.remove(&number);
+    }
+}
+
+/// An active FAT entry and its current name and parent.
+struct Node {
+    filesystem: Weak<Fat32>,
+    number: u64,
+    location: Mutex<Location>,
+    mapping: MappedFile,
+}
+
+/// Namespace state of a vnode, serialized by the containing volume lock.
+struct Location {
+    parent: Option<Vnode>,
+    name: String,
+    removed: bool,
+    opens: usize,
+}
+
 impl Fat32 {
-    /// Probes and mounts a FAT32 volume on `device`.
-    pub fn new(device: Arc<BlockDevice>) -> Result<Arc<Self>> {
-        let claim = device.claim().map_err(Error::from)?;
-        let mut boot = [0u8; 512];
-        if device.read_bytes(0, &mut boot).map_err(Error::from)? != boot.len() {
-            return Err(Error::Io);
+    /// Claims and validates the FAT32 volume before publishing its root.
+    pub(super) fn new(device: Arc<BlockDevice>, read_only: bool) -> Result<Arc<Self>> {
+        let claim = if read_only {
+            device.claim()
+        } else {
+            device.claim_writable()
         }
-        let mut geometry = parse_boot(&boot, device.size_bytes())?;
-        if let Some(offset) = geometry.fs_info_offset {
-            let mut info = [0u8; 512];
-            if device.read_bytes(offset, &mut info).map_err(Error::from)? == info.len()
-                && le32(&info, 0) == 0x4161_5252
-                && le32(&info, 484) == 0x6141_7272
-                && le32(&info, 508) == 0xaa55_0000
-            {
-                let free = le32(&info, 488);
-                if free != u32::MAX && free <= geometry.cluster_count {
-                    geometry.free_clusters = Some(free);
-                }
-            }
+        .map_err(Error::from)?;
+        validate_boot_sector(claim.device())?;
+        let storage = Arc::new(VolumeStorage {
+            claim,
+            discard_unmount_writes: AtomicBool::new(false),
+        });
+        let core = Core::new(
+            Disk {
+                storage: storage.clone(),
+                position: 0,
+                cached_sector: None,
+                sector: zeroed(device.logical_block_size() as usize)?,
+            },
+            fatfs::FsOptions::new().time_provider(WallClock),
+        )
+        .map_err(error)?;
+
+        if core.fat_type() != fatfs::FatType::Fat32 {
+            return Err(Error::Unsupported);
         }
+
         let filesystem = Arc::new(Self {
             id: FilesystemId::allocate(),
-            volume: Arc::new(FatVolume {
-                claim,
-                geometry,
-                metadata: super::io::metadata_object(&device)?,
+            state: Mutex::new(Volume {
+                core: Some(core),
+                identities: Identities {
+                    directories: BTreeMap::new(),
+                    last: ROOT,
+                },
             }),
             root: Once::new(),
-            cache: VnodeCache::new(),
-            objects: super::cache::ObjectCache::new(),
+            nodes: VnodeCache::new(),
+            storage,
         });
-        filesystem
-            .volume
-            .validate_cluster(filesystem.volume.geometry.root_cluster)?;
-        let root = Vnode::new(
-            VnodeKey {
-                filesystem: filesystem.id,
-                node: NodeId::new(ROOT_NODE),
-            },
-            VnodeKind::Directory,
-            Box::new(FatNode {
-                filesystem: Arc::downgrade(&filesystem),
-                kind: VnodeKind::Directory,
-                first_cluster: filesystem.volume.geometry.root_cluster,
-                size: 0,
-                entry_offset: None,
-                parent: None,
-            }),
-        );
+        let root = filesystem.node(ROOT, VnodeKind::Directory, None, String::new())?;
         filesystem.root.call_once(|| root);
         Ok(filesystem)
     }
 
-    /// Decode one cluster at a time and stop as soon as the visitor is done.
-    fn visit_directory(
-        &self,
-        first_cluster: u32,
-        start: u64,
-        mut visit: impl FnMut(Record) -> Result<bool>,
-    ) -> Result<()> {
-        self.volume.validate_cluster(first_cluster)?;
-        let cluster_bytes = self.volume.geometry.bytes_per_cluster as usize;
-        let mut cluster = first_cluster;
-        let mut traversed = 0u32;
-        if !start.is_multiple_of(32) {
-            return Err(Error::InvalidArgument);
-        }
-        let skip = start / cluster_bytes as u64;
-        if skip >= u64::from(self.volume.geometry.cluster_count) {
-            return Ok(());
-        }
-        // Follow only FAT metadata over the prefix. Do not reread directory
-        // data or allocate/decode old names when resuming a listing.
-        for _ in 0..skip {
-            let Some(next) = self.volume.next_cluster(cluster)? else {
-                return Ok(());
-            };
-            cluster = next;
-            traversed += 1;
-        }
-        let mut logical = skip * cluster_bytes as u64;
-        let mut within = (start % cluster_bytes as u64) as usize / 32;
-        let mut lfn = Vec::<[u8; 32]>::new();
-        let mut bytes = zeroed(cluster_bytes)?;
-        loop {
-            traversed = traversed.checked_add(1).ok_or(Error::Io)?;
-            if traversed > self.volume.geometry.cluster_count {
-                return Err(Error::Io);
-            }
-            let absolute = self.volume.cluster_offset(cluster)?;
-            if self
-                .volume
-                .metadata
-                .read_at(absolute, &mut bytes)
-                .map_err(Error::from)?
-                != bytes.len()
-            {
-                return Err(Error::Io);
-            }
-            let (entries, _) = bytes.as_chunks::<32>();
-            for (index, entry) in entries.iter().enumerate().skip(within) {
-                match entry[0] {
-                    0x00 => return Ok(()),
-                    0xe5 => {
-                        lfn.clear();
-                        continue;
-                    }
-                    _ => {}
-                }
-                if entry[11] == ATTR_LONG_NAME {
-                    let mut part = [0u8; 32];
-                    part.copy_from_slice(entry);
-                    // VFAT permits at most 20 slots (255 UTF-16 code units).
-                    // Discard malformed prefixes instead of growing without bound.
-                    if lfn.len() == 20 {
-                        lfn.clear();
-                    }
-                    lfn.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
-                    lfn.push(part);
-                    continue;
-                }
-                if entry[11] & ATTR_VOLUME_ID != 0 {
-                    lfn.clear();
-                    continue;
-                }
-                let short: [u8; 11] = entry[..11].try_into().map_err(|_| Error::Io)?;
-                let name =
-                    decode_lfn(&lfn, &short).unwrap_or_else(|| decode_short(&short, entry[12]));
-                lfn.clear();
-                if name.as_ref() == b"." || name.as_ref() == b".." || name.is_empty() {
-                    continue;
-                }
-                let first = u32::from(le16(entry, 26)) | (u32::from(le16(entry, 20)) << 16);
-                let attributes = entry[11];
-                if attributes & ATTR_DIRECTORY != 0 && first == 0 {
-                    continue;
-                }
-                if !visit(Record {
-                    name,
-                    first_cluster: first,
-                    size: u64::from(le32(entry, 28)),
-                    attributes,
-                    entry_offset: absolute + (index * 32) as u64,
-                    next_offset: logical + ((index + 1) * 32) as u64,
-                })? {
-                    return Ok(());
-                }
-            }
-            let Some(next) = self.volume.next_cluster(cluster)? else {
-                return Ok(());
-            };
-            cluster = next;
-            logical += cluster_bytes as u64;
-            within = 0;
-        }
-    }
-
-    fn vnode(self: &Arc<Self>, record: &Record, parent: &Vnode) -> Result<Vnode> {
-        self.cache.get_or_create(record.entry_offset, || {
+    /// Returns the single active vnode for a mount-local identity.
+    fn node(
+        self: &Arc<Self>,
+        number: u64,
+        kind: VnodeKind,
+        parent: Option<Vnode>,
+        name: String,
+    ) -> Result<Vnode> {
+        self.nodes.get_or_create(number, || {
             Ok(Vnode::new(
-                record.key(self.id),
-                record.kind(),
-                Box::new(FatNode {
+                self.key(number),
+                kind,
+                Box::new(Node {
                     filesystem: Arc::downgrade(self),
-                    kind: record.kind(),
-                    first_cluster: record.first_cluster,
-                    size: record.size,
-                    entry_offset: Some(record.entry_offset),
-                    parent: Some(parent.clone()),
+                    number,
+                    location: Mutex::new(Location {
+                        parent,
+                        name,
+                        removed: false,
+                        opens: 0,
+                    }),
+                    mapping: MappedFile::new(),
                 }),
             ))
         })
+    }
+
+    /// Builds the VFS key for a registered FAT entry.
+    fn key(&self, number: u64) -> VnodeKey {
+        VnodeKey {
+            filesystem: self.id,
+            node: NodeId::new(number),
+        }
     }
 }
 
 impl FileSystem for Fat32 {
-    fn read_only(&self) -> bool {
-        true
-    }
+    /// Returns the mount's filesystem identity.
     fn id(&self) -> FilesystemId {
         self.id
     }
 
-    fn name(&self) -> &'static str {
-        FAT32_NAME
+    /// Returns the native FAT32 filesystem name.
+    fn name(&self) -> &str {
+        "fat32"
     }
 
+    /// Pins the FAT root vnode.
     fn root(&self) -> Vnode {
-        self.root.get().cloned().expect("fat32: root initialized")
+        self.root.get().expect("fat32 root initialized").clone()
     }
 
+    /// Reports cluster usage from the FAT.
     fn statfs(&self) -> StatFs {
-        let total_bytes = u64::from(self.volume.geometry.cluster_count)
-            * u64::from(self.volume.geometry.bytes_per_cluster);
-        let used_bytes = self.volume.geometry.free_clusters.map_or(0, |free| {
-            u64::from(self.volume.geometry.cluster_count - free)
-                * u64::from(self.volume.geometry.bytes_per_cluster)
-        });
+        let volume = self.state.lock();
+        let core = volume.core.as_ref().expect("live fat32 mount");
+        let Ok(stats) = core.stats() else {
+            return StatFs {
+                filesystem_type: 0x4d44,
+                block_size: u64::from(core.cluster_size()),
+                ..Default::default()
+            };
+        };
+
+        let block_size = u64::from(stats.cluster_size());
         StatFs {
             filesystem_type: 0x4d44,
-            block_size: u64::from(self.volume.geometry.bytes_per_cluster),
-            total_bytes,
-            used_bytes,
-            total_nodes: u64::from(self.volume.geometry.cluster_count),
-            used_nodes: 0,
+            block_size,
+            total_bytes: u64::from(stats.total_clusters()) * block_size,
+            used_bytes: u64::from(stats.total_clusters().saturating_sub(stats.free_clusters()))
+                * block_size,
+            ..Default::default()
         }
     }
 
+    fn read_only(&self) -> bool {
+        !self.storage.claim.writable()
+    }
+
+    /// Flushes directory and allocation metadata, followed by device data.
     fn sync(&self) -> Result<()> {
-        self.volume.device().flush().map_err(Error::from)
+        if self.read_only() {
+            return Ok(());
+        }
+        self.state
+            .lock()
+            .core
+            .as_ref()
+            .ok_or(Error::Io)?
+            .flush()
+            .map_err(error)
     }
 }
 
-impl FatNode {
+impl Drop for Fat32 {
+    /// Finishes FAT metadata and flushes the clean-volume flag before release.
+    fn drop(&mut self) {
+        if let Some(core) = self.state.get_mut().core.take() {
+            let read_only = self.read_only();
+            self.storage
+                .discard_unmount_writes
+                .store(read_only, Ordering::Relaxed);
+
+            if let Err(failure) = core.unmount() {
+                log::error!("fat32 unmount: {failure}");
+            }
+            if !read_only && let Err(failure) = self.storage.claim.device().flush() {
+                log::error!("fat32 flush: {failure:?}");
+            }
+        }
+    }
+}
+
+impl Node {
+    /// Pins the volume while performing an operation on an entry.
     fn filesystem(&self) -> Result<Arc<Fat32>> {
         self.filesystem.upgrade().ok_or(Error::Io)
     }
 
-    fn directory_cluster(&self) -> Result<u32> {
-        if self.kind == VnodeKind::Directory {
-            Ok(self.first_cluster)
-        } else {
-            Err(Error::NotDirectory)
+    fn writable_filesystem(&self) -> Result<Arc<Fat32>> {
+        let filesystem = self.filesystem()?;
+        if filesystem.read_only() {
+            return Err(Error::ReadOnly);
         }
+        Ok(filesystem)
+    }
+
+    /// Opens the recorded directory by walking its canonical components.
+    fn directory<'volume>(&self, core: &'volume Core) -> Result<Directory<'volume>> {
+        let mut names = Vec::new();
+        let mut parent = {
+            let location = self.location.lock();
+
+            if location.removed {
+                return Err(Error::NotFound);
+            }
+            if location.parent.is_some() {
+                names.push(location.name.clone());
+            }
+            location.parent.clone()
+        };
+
+        while let Some(vnode) = parent {
+            let node = vnode.operations_as::<Self>().ok_or(Error::Io)?;
+            let location = node.location.lock();
+
+            if location.removed {
+                return Err(Error::NotFound);
+            }
+            if location.parent.is_some() {
+                names.push(location.name.clone());
+            }
+            parent = location.parent.clone();
+        }
+
+        let mut dir = core.root_dir();
+
+        for name in names.iter().rev() {
+            dir = dir.open_dir(name).map_err(error)?;
+        }
+
+        Ok(dir)
+    }
+
+    /// Finds this vnode's actual directory entry and checks that it still exists.
+    fn entry<'volume>(&self, core: &'volume Core) -> Result<Entry<'volume>> {
+        let (parent, name) = {
+            let location = self.location.lock();
+
+            if location.removed {
+                return Err(Error::NotFound);
+            }
+            (
+                location.parent.clone().ok_or(Error::InvalidArgument)?,
+                location.name.clone(),
+            )
+        };
+
+        let directory = parent
+            .operations_as::<Self>()
+            .ok_or(Error::Io)?
+            .directory(core)?;
+        find(&directory, &name)
+    }
+
+    /// Opens a regular stream and checks the FAT read-only attribute for mutations.
+    fn file<'volume>(&self, core: &'volume Core, write: bool) -> Result<(File<'volume>, u64)> {
+        let entry = self.entry(core)?;
+
+        if entry.is_dir() {
+            return Err(Error::IsDirectory);
+        }
+
+        if write
+            && entry
+                .attributes()
+                .contains(fatfs::FileAttributes::READ_ONLY)
+        {
+            return Err(Error::PermissionDenied);
+        }
+
+        Ok((entry.to_file(), entry.len()))
+    }
+
+    /// Builds Unix-style metadata from the type, size, and FAT attributes.
+    fn attributes(&self, vnode: &Vnode, core: &Core, mount_read_only: bool) -> Result<VnodeAttr> {
+        let (size, read_only, accessed, modified) = if self.number == ROOT {
+            (0, false, 0, 0)
+        } else {
+            let entry = self.entry(core)?;
+            (
+                entry.len(),
+                entry
+                    .attributes()
+                    .contains(fatfs::FileAttributes::READ_ONLY),
+                nanos(DateTime::new(entry.accessed(), Time::new(0, 0, 0, 0))),
+                nanos(entry.modified()),
+            )
+        };
+        let kind = vnode.kind();
+        Ok(VnodeAttr {
+            key: vnode.key(),
+            kind,
+            uid: 0,
+            gid: 0,
+            size,
+            mode: if mount_read_only || read_only {
+                0o555
+            } else {
+                0o755
+            },
+            links: if kind == VnodeKind::Directory { 2 } else { 1 },
+            accessed_ns: accessed,
+            modified_ns: modified,
+            changed_ns: modified,
+        })
+    }
+
+    /// Returns the bytes read and the number available at this position.
+    fn read_range(
+        &self,
+        filesystem: &Fat32,
+        offset: u64,
+        bytes: &mut [u8],
+    ) -> Result<(usize, usize)> {
+        let volume = filesystem.state.lock();
+        let (mut file, size) = self.file(volume.core.as_ref().ok_or(Error::Io)?, false)?;
+
+        if offset >= size {
+            return Ok((0, 0));
+        }
+
+        if file.seek(SeekFrom::Start(offset)).map_err(error)? != offset {
+            return Err(Error::Io);
+        }
+        let expected = bytes.len().min((size - offset) as usize);
+        let read = read_bytes(&mut file, &mut bytes[..expected])?;
+
+        Ok((read, expected))
+    }
+
+    /// Serializes writes and EOF selection while allowing user-buffer faults
+    /// to read from the volume between chunks.
+    fn write(&self, offset: Option<u64>, source: &IoSource<'_>) -> Result<(usize, u64)> {
+        let filesystem = self.writable_filesystem()?;
+        let _writer = self.mapping.transfer.write();
+        let size = {
+            let volume = filesystem.state.lock();
+            self.file(volume.core.as_ref().ok_or(Error::Io)?, true)?.1
+        };
+        let offset = offset.unwrap_or(size);
+
+        if source.is_empty() {
+            return Ok((0, offset));
+        }
+        if offset
+            .checked_add(source.len() as u64)
+            .is_none_or(|end| end > u32::MAX as u64)
+        {
+            return Err(Error::FileTooLarge);
+        }
+
+        let written = staged_write(source, |done, bytes| {
+            let start = offset + done as u64;
+            let volume = filesystem.state.lock();
+            let (mut file, size) = self.file(volume.core.as_ref().ok_or(Error::Io)?, true)?;
+            file.seek(SeekFrom::Start(start.min(size))).map_err(error)?;
+
+            let result = (|| {
+                if start > size {
+                    extend(&mut file, start - size)?;
+                }
+
+                write_bytes(&mut file, bytes)
+            })();
+
+            let result = match result {
+                Err(failure) if start > size => shrink(&mut file, size).and(Err(failure)),
+                Ok(written) => file.flush().map_err(error).map(|()| written),
+                result => result,
+            };
+            let length = match result {
+                Ok(written) => size.max(start + written as u64),
+                Err(_) => file.seek(SeekFrom::End(0)).unwrap_or(size),
+            };
+            self.mapping
+                .refresh(start, start + bytes.len() as u64, length);
+
+            result
+        })?;
+
+        Ok((written, offset + written as u64))
     }
 }
 
-impl VnodeOps for FatNode {
+impl VnodeOps for Node {
+    /// Supports checked downcasts within this adapter.
     fn as_any(&self) -> &dyn Any {
         self
     }
 
+    /// Resolves every lookup against the FAT core so aliases cannot remain stale.
+    fn cache_names(&self) -> bool {
+        false
+    }
+
+    /// Returns synthetic Unix metadata for a FAT entry.
     fn getattr(&self, vnode: &Vnode) -> Result<VnodeAttr> {
-        Ok(VnodeAttr {
-            uid: 0,
-            gid: 0,
-            key: vnode.key(),
-            kind: self.kind,
-            size: self.size,
-            links: if self.kind == VnodeKind::Directory {
-                2
-            } else {
-                1
-            },
-            // FAT has no Unix execute bits. Treat all visible files as
-            // executable/readable, as other Unix FAT implementations do when
-            // no per-file mode metadata exists.
-            mode: 0o555,
-            accessed_ns: 0,
-            modified_ns: 0,
-            changed_ns: 0,
-        })
-    }
-
-    fn setattr(&self, _vnode: &Vnode, _attr: SetAttr) -> Result<()> {
-        Err(Error::ReadOnly)
-    }
-
-    fn lookup(&self, directory: &Vnode, name: &[u8]) -> Result<Vnode> {
         let filesystem = self.filesystem()?;
-        let mut found = None;
-        filesystem.visit_directory(self.directory_cluster()?, 0, |record| {
-            if names_equal(&record.name, name) {
-                found = Some(record);
-            }
-            Ok(found.is_none())
-        })?;
-        filesystem.vnode(&found.ok_or(Error::NotFound)?, directory)
+        let volume = filesystem.state.lock();
+        self.attributes(
+            vnode,
+            volume.core.as_ref().ok_or(Error::Io)?,
+            filesystem.read_only(),
+        )
     }
 
-    fn parent(&self, directory: &Vnode) -> Result<Vnode> {
-        if self.entry_offset.is_none() {
-            Ok(directory.clone())
-        } else {
-            self.parent.clone().ok_or(Error::Io)
+    /// Applies changes representable by FAT32's size and read-only fields.
+    fn setattr(&self, vnode: &Vnode, attrs: SetAttr) -> Result<()> {
+        let filesystem = self.writable_filesystem()?;
+        if attrs.uid.is_some_and(|uid| uid != 0) || attrs.gid.is_some_and(|gid| gid != 0) {
+            return Err(Error::Unsupported);
         }
+        let metadata =
+            attrs.mode.is_some() || attrs.accessed_ns.is_some() || attrs.modified_ns.is_some();
+        if metadata && vnode.kind() != VnodeKind::Regular {
+            return Err(Error::Unsupported);
+        }
+
+        if let Some(size) = attrs.size {
+            self.truncate(vnode, size)?;
+        }
+
+        if metadata {
+            let _writer = self.mapping.transfer.write();
+            let volume = filesystem.state.lock();
+            let (mut file, _) = self.file(volume.core.as_ref().ok_or(Error::Io)?, false)?;
+
+            if let Some(mode) = attrs.mode {
+                let mut attributes = file.attributes();
+                attributes.set(fatfs::FileAttributes::READ_ONLY, mode & 0o222 == 0);
+                file.set_attributes(attributes);
+            }
+
+            if let Some(accessed) = attrs.accessed_ns {
+                file.set_accessed(timestamp(accessed).date);
+            }
+
+            if let Some(modified) = attrs.modified_ns {
+                file.set_modified(timestamp(modified));
+            }
+
+            file.flush().map_err(error)?;
+        }
+
+        Ok(())
     }
 
+    /// Pins live FAT entries so unlink cannot reclaim clusters underneath I/O.
+    fn open(&self, vnode: &Vnode, flags: u32) -> Result<usize> {
+        let filesystem = self.filesystem()?;
+        let volume = filesystem.state.lock();
+        if super::OpenFlags::from_bits_retain(flags).contains(super::OpenFlags::WRITE) {
+            if filesystem.read_only() {
+                return Err(Error::ReadOnly);
+            }
+            self.file(volume.core.as_ref().ok_or(Error::Io)?, true)?;
+        } else {
+            self.attributes(
+                vnode,
+                volume.core.as_ref().ok_or(Error::Io)?,
+                filesystem.read_only(),
+            )?;
+        }
+
+        let mut location = self.location.lock();
+        location.opens = location.opens.checked_add(1).ok_or(Error::Busy)?;
+        Ok(0)
+    }
+
+    /// Releases one live open context.
+    fn close(&self, _vnode: &Vnode, _context: usize, _flags: u32) {
+        let mut location = self.location.lock();
+        debug_assert!(location.opens != 0);
+        location.opens -= 1;
+    }
+
+    /// Resolves both long names and case-insensitive DOS aliases.
+    fn lookup(&self, directory: &Vnode, name: &[u8]) -> Result<Vnode> {
+        if directory.kind() != VnodeKind::Directory {
+            return Err(Error::NotDirectory);
+        }
+        let name = component(name)?;
+        let filesystem = self.filesystem()?;
+        let mut volume = filesystem.state.lock();
+        let Volume { core, identities } = &mut *volume;
+        let dir = self.directory(core.as_ref().ok_or(Error::Io)?)?;
+        let entry = find(&dir, name)?;
+        let canonical = entry.file_name();
+        let number = identities.number(self.number, &canonical)?;
+        filesystem.node(number, kind(&entry), Some(directory.clone()), canonical)
+    }
+
+    /// Pins the directory's current parent.
+    fn parent(&self, directory: &Vnode) -> Result<Vnode> {
+        let location = self.location.lock();
+        Ok(location.parent.clone().unwrap_or_else(|| directory.clone()))
+    }
+
+    /// Publishes a regular file or directory with a FAT-compatible name.
     fn create(
         &self,
-        _directory: &Vnode,
-        _name: &[u8],
-        _kind: CreateKind,
+        directory: &Vnode,
+        name: &[u8],
+        create: CreateKind,
         _permissions: Permissions,
     ) -> Result<Vnode> {
-        Err(Error::ReadOnly)
-    }
+        let filesystem = self.writable_filesystem()?;
+        let requested = component(name)?;
+        let mut volume = filesystem.state.lock();
+        let Volume { core, identities } = &mut *volume;
+        let dir = self.directory(core.as_ref().ok_or(Error::Io)?)?;
 
-    fn unlink(&self, _directory: &Vnode, _name: &[u8], _remove_directory: bool) -> Result<()> {
-        Err(Error::ReadOnly)
-    }
-
-    fn rename(
-        &self,
-        _source: &Vnode,
-        _source_name: &[u8],
-        _target: &Vnode,
-        _target_name: &[u8],
-    ) -> Result<()> {
-        Err(Error::ReadOnly)
-    }
-
-    fn truncate(&self, _vnode: &Vnode, _size: u64) -> Result<()> {
-        Err(Error::ReadOnly)
-    }
-
-    fn memory_object(&self, _vnode: &Vnode) -> Result<Arc<VmObject>> {
-        if self.kind == VnodeKind::Directory {
-            return Err(Error::IsDirectory);
+        match find(&dir, requested) {
+            Ok(_) => return Err(Error::AlreadyExists),
+            Err(Error::NotFound) => {}
+            Err(failure) => return Err(failure),
         }
 
+        match create {
+            CreateKind::Directory => {
+                dir.create_dir(requested).map_err(error)?;
+            }
+            CreateKind::Regular => {
+                dir.create_file(requested)
+                    .map_err(error)?
+                    .flush()
+                    .map_err(error)?;
+            }
+            _ => return Err(Error::Unsupported),
+        }
+
+        let entry = find(&dir, requested)?;
+        let canonical = entry.file_name();
+        let number = identities.number(self.number, &canonical)?;
+        filesystem.node(number, kind(&entry), Some(directory.clone()), canonical)
+    }
+
+    /// Removes an unpinned file or an empty directory and releases its clusters.
+    fn unlink(&self, directory: &Vnode, name: &[u8], remove_directory: bool) -> Result<()> {
+        let filesystem = self.writable_filesystem()?;
+        let target = self.lookup(directory, name)?;
+        let node = target.operations_as::<Self>().ok_or(Error::Io)?;
+
+        if (target.kind() == VnodeKind::Directory) != remove_directory {
+            return Err(if remove_directory {
+                Error::NotDirectory
+            } else {
+                Error::IsDirectory
+            });
+        }
+
+        let mut volume = filesystem.state.lock();
+        let Volume { core, identities } = &mut *volume;
+        let dir = self.directory(core.as_ref().ok_or(Error::Io)?)?;
+        let mut location = node.location.lock();
+
+        if location.opens != 0 || node.mapping.is_mapped() {
+            return Err(Error::Busy);
+        }
+
+        dir.remove(&location.name).map_err(error)?;
+        identities.remove(self.number, &location.name, node.number);
+        location.removed = true;
+
+        Ok(())
+    }
+
+    /// Moves an entry and updates live identities after the on-disk rename.
+    fn rename(
+        &self,
+        source: &Vnode,
+        source_name: &[u8],
+        destination: &Vnode,
+        new_name: &[u8],
+    ) -> Result<()> {
+        if source.key().filesystem != destination.key().filesystem {
+            return Err(Error::CrossDevice);
+        }
+        let filesystem = self.writable_filesystem()?;
+
+        let new_name = component(new_name)?;
+        let target = self.lookup(source, source_name)?;
+        let node = target.operations_as::<Self>().ok_or(Error::Io)?;
+        let dest = destination
+            .operations_as::<Self>()
+            .ok_or(Error::CrossDevice)?;
+        let mut volume = filesystem.state.lock();
+        let Volume { core, identities } = &mut *volume;
+        let core = core.as_ref().ok_or(Error::Io)?;
+        let mut ancestor = Some(destination.clone());
+
+        while let Some(vnode) = ancestor {
+            if vnode.key() == target.key() {
+                return Err(Error::InvalidArgument);
+            }
+
+            let entry = vnode.operations_as::<Self>().ok_or(Error::Io)?;
+            ancestor = entry.location.lock().parent.clone();
+        }
+
+        let source_dir = self.directory(core)?;
+        let destination_dir = dest.directory(core)?;
+        let mut location = node.location.lock();
+        let old_name = location.name.clone();
+
+        let replaced = match find(&destination_dir, new_name) {
+            Ok(entry) if dest.number == self.number && entry.file_name() == old_name => {
+                return Ok(());
+            }
+            Ok(entry) => {
+                if entry.is_dir() != (target.kind() == VnodeKind::Directory) {
+                    return Err(if entry.is_dir() {
+                        Error::IsDirectory
+                    } else {
+                        Error::NotDirectory
+                    });
+                }
+                if entry.is_dir() {
+                    require_empty(&entry.to_dir())?;
+                }
+
+                let canonical = entry.file_name();
+                let number = identities.number(dest.number, &canonical)?;
+                let vnode = filesystem.node(
+                    number,
+                    kind(&entry),
+                    Some(destination.clone()),
+                    canonical.clone(),
+                )?;
+                let replaced_node = vnode.operations_as::<Self>().ok_or(Error::Io)?;
+
+                if replaced_node.location.lock().opens != 0 || replaced_node.mapping.is_mapped() {
+                    return Err(Error::Busy);
+                }
+
+                let backup = backup_name(&destination_dir, number)?;
+                reserve_slot(&destination_dir, &backup)?;
+                destination_dir
+                    .rename(&canonical, &destination_dir, &backup)
+                    .map_err(error)?;
+                Some((vnode, canonical, backup))
+            }
+            Err(Error::NotFound) => None,
+            Err(failure) => return Err(failure),
+        };
+
+        let rename = reserve_slot(&destination_dir, new_name).and_then(|()| {
+            source_dir
+                .rename(&old_name, &destination_dir, new_name)
+                .map_err(error)
+        });
+
+        if let Err(failure) = rename {
+            if let Some((_, previous, backup)) = &replaced
+                && let Err(restore) = destination_dir.rename(backup, &destination_dir, previous)
+            {
+                log::error!(
+                    "fat32 could not restore destination {previous} from {backup}: {restore}"
+                );
+                return Err(Error::Io);
+            }
+            return Err(failure);
+        }
+
+        if let Some((vnode, previous, backup)) = replaced {
+            let retired = vnode
+                .operations_as::<Self>()
+                .expect("fat32 replacement identity");
+            retired.location.lock().removed = true;
+            identities.remove(dest.number, &previous, retired.number);
+
+            if let Err(failure) = destination_dir.remove(&backup) {
+                log::error!("fat32 could not remove replaced entry {backup}: {failure}");
+            }
+        }
+        let canonical = find(&destination_dir, new_name)?.file_name();
+
+        if let Some(entries) = identities.directories.get_mut(&self.number) {
+            entries.remove(&old_name);
+        }
+        identities
+            .directories
+            .entry(dest.number)
+            .or_default()
+            .insert(canonical.clone(), node.number);
+        location.name = canonical;
+        location.parent = Some(destination.clone());
+
+        Ok(())
+    }
+
+    /// Reads regular file data without holding the volume lock across faults.
+    fn read_at(&self, _vnode: &Vnode, offset: u64, sink: &mut IoSink<'_>) -> Result<usize> {
         let filesystem = self.filesystem()?;
-        let key = self.entry_offset.ok_or(Error::Io)?;
-        filesystem.objects.get_or_create(key, || {
-            Ok(VmObject::with_pager(
-                self.size,
-                Arc::new(FatPager {
-                    volume: filesystem.volume.clone(),
-                    first_cluster: self.first_cluster,
-                    size: self.size,
-                    chain: Mutex::new(ClusterChain::default()),
-                }),
-            ))
+        let _reader = self.mapping.transfer.read();
+        staged_read(sink, |done, bytes| {
+            let position = offset.checked_add(done as u64).ok_or(Error::FileTooLarge)?;
+            self.read_range(&filesystem, position, bytes)
+                .map(|(read, _)| read)
         })
     }
 
+    /// Retains the entry and mount for private and shared read-only mappings.
+    fn mapping_object(
+        &self,
+        vnode: &Vnode,
+        _context: usize,
+        offset: u64,
+        length: u64,
+    ) -> Result<(Arc<VmObject>, u64)> {
+        let filesystem = self.filesystem()?;
+        let volume = filesystem.state.lock();
+        let size = self.file(volume.core.as_ref().ok_or(Error::Io)?, false)?.1;
+
+        self.mapping.mapping(
+            size,
+            offset,
+            length,
+            MappedPager {
+                vnode: vnode.clone(),
+                filesystem: filesystem.clone(),
+                read: |vnode: &Vnode, filesystem: &Fat32, position, bytes: &mut [u8]| {
+                    let node = vnode.operations_as::<Self>().ok_or(Error::Io)?;
+                    let (read, expected) = node.read_range(filesystem, position, bytes)?;
+
+                    if read != expected {
+                        return Err(Error::Io);
+                    }
+
+                    Ok(read)
+                },
+            },
+        )
+    }
+
+    /// Writes bytes at a supplied position and initializes any new gap.
+    fn write_at(&self, _vnode: &Vnode, offset: u64, source: &IoSource<'_>) -> Result<usize> {
+        self.write(Some(offset), source).map(|(written, _)| written)
+    }
+
+    /// Appends bytes while keeping EOF selection atomic with the write.
+    fn append(&self, _vnode: &Vnode, source: &IoSource<'_>) -> Result<(usize, u64)> {
+        self.write(None, source)
+    }
+
+    /// Truncates or zero-extends a regular file.
+    fn truncate(&self, _vnode: &Vnode, size: u64) -> Result<()> {
+        let filesystem = self.writable_filesystem()?;
+        if size > u32::MAX as u64 {
+            return Err(Error::FileTooLarge);
+        }
+
+        let _writer = self.mapping.transfer.write();
+        let volume = filesystem.state.lock();
+        let (mut file, old_size) = self.file(volume.core.as_ref().ok_or(Error::Io)?, true)?;
+        file.seek(SeekFrom::Start(old_size.min(size)))
+            .map_err(error)?;
+
+        let result = if size < old_size {
+            shrink(&mut file, size)
+        } else {
+            match extend(&mut file, size - old_size) {
+                Ok(()) => file.flush().map_err(error),
+                Err(failure) => shrink(&mut file, old_size).and(Err(failure)),
+            }
+        };
+        let length = if result.is_ok() {
+            size
+        } else {
+            file.seek(SeekFrom::End(0)).unwrap_or(old_size)
+        };
+        self.mapping
+            .refresh(size.min(old_size), size.max(old_size), length);
+
+        result
+    }
+
+    /// Takes a coherent executable snapshot under the volume lock.
+    fn read_executable(&self, vnode: &Vnode) -> Result<(VnodeAttr, Vec<u8>)> {
+        let filesystem = self.filesystem()?;
+        let volume = filesystem.state.lock();
+        let core = volume.core.as_ref().ok_or(Error::Io)?;
+        let attrs = self.attributes(vnode, core, filesystem.read_only())?;
+        let (mut file, size) = self.file(core, false)?;
+        let mut bytes = zeroed(size.try_into().map_err(|_| Error::FileTooLarge)?)?;
+
+        if read_bytes(&mut file, &mut bytes)? != bytes.len() {
+            return Err(Error::Io);
+        }
+
+        Ok((attrs, bytes))
+    }
+
+    /// Iterates over the core's visible names and assigns mount-local vnode keys.
     fn readdir(
         &self,
         directory: &Vnode,
         cursor: u64,
         maximum: usize,
     ) -> Result<(Vec<DirEntry>, u64)> {
-        let mut result = Vec::new();
-        if maximum == 0 {
-            return Ok((result, cursor));
-        }
-        let mut next = cursor;
-        if next == 0 {
-            result.push(DirEntry {
-                name: Arc::from(&b"."[..]),
-                key: directory.key(),
-                kind: VnodeKind::Directory,
-                offset: 1,
-            });
-            next = 1;
-        }
-        if next == 1 && result.len() < maximum {
-            let parent = self.parent(directory)?;
-            result.push(DirEntry {
-                name: Arc::from(&b".."[..]),
-                key: parent.key(),
-                kind: VnodeKind::Directory,
-                offset: DIRECTORY_CURSOR_BASE,
-            });
-            next = DIRECTORY_CURSOR_BASE;
-        }
         let filesystem = self.filesystem()?;
-        if result.len() == maximum {
-            return Ok((result, next));
+        let mut volume = filesystem.state.lock();
+        let Volume { core, identities } = &mut *volume;
+        let dir = self.directory(core.as_ref().ok_or(Error::Io)?)?;
+        let mut output = Vec::new();
+        let mut next = cursor;
+
+        for (name, vnode, cookie) in [
+            (b".".as_slice(), directory.clone(), 1),
+            (b"..", self.parent(directory)?, 2),
+        ] {
+            if cookie > next && output.len() < maximum {
+                output.push(DirEntry {
+                    name: name.into(),
+                    key: vnode.key(),
+                    kind: VnodeKind::Directory,
+                    offset: cookie,
+                });
+                next = cookie;
+            }
         }
-        let start = next.saturating_sub(DIRECTORY_CURSOR_BASE);
-        filesystem.visit_directory(self.directory_cluster()?, start, |record| {
-            result.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
-            let key = record.key(filesystem.id);
-            let kind = record.kind();
-            next = record
-                .next_offset
-                .checked_add(DIRECTORY_CURSOR_BASE)
-                .ok_or(Error::Io)?;
-            result.push(DirEntry {
-                name: record.name,
-                key,
-                kind,
+
+        let mut index = 2u64;
+
+        for entry in dir.iter() {
+            if output.len() == maximum {
+                break;
+            }
+
+            let entry = entry.map_err(error)?;
+            let name = entry.file_name();
+            if name == "." || name == ".." {
+                continue;
+            }
+
+            index += 1;
+
+            if index <= cursor {
+                continue;
+            }
+
+            let number = identities.number(self.number, &name)?;
+            next = index;
+            output.push(DirEntry {
+                name: name.into_bytes().into(),
+                key: filesystem.key(number),
+                kind: kind(&entry),
                 offset: next,
             });
-            Ok(result.len() < maximum)
-        })?;
-        Ok((result, next))
+        }
+
+        Ok((output, next))
     }
 
+    /// Flushes the file and FAT metadata to the backing device.
     fn fsync(&self, _vnode: &Vnode) -> Result<()> {
         self.filesystem()?.sync()
     }
 }
 
-fn parse_boot(boot: &[u8; 512], device_bytes: u64) -> Result<Geometry> {
+/// Validates the FAT32 layout and bounds it to the claimed device.
+fn validate_boot_sector(device: &BlockDevice) -> Result<()> {
+    let mut boot = [0; 512];
+
+    if device.read_bytes(0, &mut boot).map_err(Error::from)? != boot.len() {
+        return Err(Error::Io);
+    }
+
     if boot[510..] != [0x55, 0xaa] {
         return Err(Error::InvalidArgument);
     }
-    let bytes_per_sector = u32::from(le16(boot, 11));
+
+    let bytes_per_sector = u32::from(le16(&boot, 11));
     let sectors_per_cluster = u32::from(boot[13]);
-    let reserved = u32::from(le16(boot, 14));
+    let reserved = u32::from(le16(&boot, 14));
     let fats = boot[16];
-    let root_entries = le16(boot, 17);
-    let total16 = le16(boot, 19);
-    let fat16 = le16(boot, 22);
-    let total_sectors = le32(boot, 32);
-    let fat_sectors = le32(boot, 36);
-    let flags = le16(boot, 40);
-    let version = le16(boot, 42);
-    let root_cluster = le32(boot, 44) & FAT_ENTRY_MASK;
-    let fs_info_sector = u32::from(le16(boot, 48));
+    let root_entries = le16(&boot, 17);
+    let total16 = le16(&boot, 19);
+    let fat16 = le16(&boot, 22);
+    let total_sectors = le32(&boot, 32);
+    let fat_sectors = le32(&boot, 36);
+    let flags = le16(&boot, 40);
+    let version = le16(&boot, 42);
+    let root_cluster = le32(&boot, 44) & 0x0fff_ffff;
+
     if !matches!(bytes_per_sector, 512 | 1024 | 2048 | 4096)
         || sectors_per_cluster == 0
         || !sectors_per_cluster.is_power_of_two()
@@ -671,6 +1120,7 @@ fn parse_boot(boot: &[u8; 512], device_bytes: u64) -> Result<Geometry> {
     {
         return Err(Error::InvalidArgument);
     }
+
     let first_data_sector = reserved
         .checked_add(
             u32::from(fats)
@@ -681,141 +1131,264 @@ fn parse_boot(boot: &[u8; 512], device_bytes: u64) -> Result<Geometry> {
     if first_data_sector >= total_sectors {
         return Err(Error::InvalidArgument);
     }
+
     let cluster_count = (total_sectors - first_data_sector) / sectors_per_cluster;
-    if cluster_count < 65_525 || root_cluster < 2 || root_cluster >= cluster_count + 2 {
+
+    if !(65_525..0x0fff_ffef).contains(&cluster_count)
+        || !(2..cluster_count + 2).contains(&root_cluster)
+    {
         return Err(Error::InvalidArgument);
     }
-    let total_bytes = u64::from(total_sectors)
-        .checked_mul(u64::from(bytes_per_sector))
-        .filter(|bytes| *bytes <= device_bytes)
-        .ok_or(Error::InvalidArgument)?;
+
+    let volume_bytes = u64::from(total_sectors) * u64::from(bytes_per_sector);
     let fat_bytes = u64::from(fat_sectors) * u64::from(bytes_per_sector);
-    if u64::from(cluster_count + 2) * 4 > fat_bytes {
+
+    if volume_bytes > device.size_bytes() || u64::from(cluster_count + 2) * 4 > fat_bytes {
         return Err(Error::InvalidArgument);
     }
+
     let active_fat = if flags & 0x80 != 0 {
         (flags & 0x0f) as u8
     } else {
         0
     };
+
     if active_fat >= fats {
         return Err(Error::InvalidArgument);
     }
-    Ok(Geometry {
-        bytes_per_cluster: bytes_per_sector * sectors_per_cluster,
-        fat_offset: u64::from(reserved) * u64::from(bytes_per_sector),
-        fat_bytes,
-        data_offset: u64::from(first_data_sector) * u64::from(bytes_per_sector),
-        total_bytes,
-        cluster_count,
-        root_cluster,
-        active_fat,
-        fs_info_offset: (fs_info_sector != 0 && fs_info_sector < reserved)
-            .then_some(u64::from(fs_info_sector) * u64::from(bytes_per_sector)),
-        free_clusters: None,
-    })
+
+    Ok(())
 }
 
-fn decode_short(short: &[u8; 11], case: u8) -> Arc<[u8]> {
-    let mut output = Vec::with_capacity(12);
-    let mut base = short[..8]
-        .iter()
-        .copied()
-        .take_while(|byte| *byte != b' ')
-        .collect::<Vec<_>>();
-    if base.first() == Some(&0x05) {
-        base[0] = 0xe5;
-    }
-    if case & 0x08 != 0 {
-        base.make_ascii_lowercase();
-    }
-    output.extend_from_slice(&base);
-    let mut extension = short[8..]
-        .iter()
-        .copied()
-        .take_while(|byte| *byte != b' ')
-        .collect::<Vec<_>>();
-    if !extension.is_empty() {
-        if case & 0x10 != 0 {
-            extension.make_ascii_lowercase();
-        }
-        output.push(b'.');
-        output.extend_from_slice(&extension);
-    }
-    Arc::from(output.into_boxed_slice())
+/// Decodes fixed-width fields in the 512-byte FAT boot record.
+fn le16(boot: &[u8; 512], offset: usize) -> u16 {
+    u16::from_le_bytes([boot[offset], boot[offset + 1]])
 }
 
-fn decode_lfn(parts: &[[u8; 32]], short: &[u8; 11]) -> Option<Arc<[u8]>> {
-    let first = parts.first()?;
-    let count = usize::from(first[0] & 0x1f);
-    if first[0] & 0xe0 != 0x40 || count == 0 || count > 20 || count != parts.len() {
-        return None;
-    }
-    let checksum = short_checksum(short);
-    for (index, part) in parts.iter().enumerate() {
-        let expected = (count - index) as u8 | if index == 0 { 0x40 } else { 0 };
-        if part[0] != expected || part[13] != checksum || part[12] != 0 || le16(part, 26) != 0 {
-            return None;
-        }
-    }
-    let mut units = Vec::with_capacity(count * 13);
-    for part in parts.iter().rev() {
-        for offset in [1usize, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30] {
-            let unit = le16(part, offset);
-            if unit == 0 {
-                return utf16_name(&units);
-            }
-            if unit != 0xffff {
-                units.push(unit);
-            }
-        }
-    }
-    utf16_name(&units)
+fn le32(boot: &[u8; 512], offset: usize) -> u32 {
+    u32::from_le_bytes([
+        boot[offset],
+        boot[offset + 1],
+        boot[offset + 2],
+        boot[offset + 3],
+    ])
 }
 
-fn utf16_name(units: &[u16]) -> Option<Arc<[u8]>> {
-    let mut name = String::new();
-    for decoded in char::decode_utf16(units.iter().copied()) {
-        name.push(decoded.ok()?);
+/// Rejects replacement of a directory containing a user entry.
+fn require_empty(directory: &Directory<'_>) -> Result<()> {
+    for entry in directory.iter() {
+        let name = entry.map_err(error)?.file_name();
+        if name != "." && name != ".." {
+            return Err(Error::NotEmpty);
+        }
     }
-    if name.is_empty()
-        || name.len() > super::path::MAX_NAME_LEN
-        || name.as_bytes().contains(&b'/')
-        || name.as_bytes().contains(&0)
-    {
-        None
+
+    Ok(())
+}
+
+/// Finds an unused short name under which a replacement can be held temporarily.
+fn backup_name(directory: &Directory<'_>, number: u64) -> Result<String> {
+    for displacement in 0..256 {
+        let candidate = format!(
+            "RX{:06X}.TMP",
+            number.wrapping_add(displacement) & 0xff_ffff
+        );
+        match find(directory, &candidate) {
+            Ok(_) => {}
+            Err(Error::NotFound) => return Ok(candidate),
+            Err(failure) => return Err(failure),
+        }
+    }
+
+    Err(Error::NoSpace)
+}
+
+/// Validates the name and ensures slots exist before the FAT core withdraws the source.
+fn reserve_slot(directory: &Directory<'_>, name: &str) -> Result<()> {
+    directory.create_file(name).map_err(error)?;
+    directory.remove(name).map_err(error)
+}
+
+/// Matches a long name or a case-insensitive short alias within a directory.
+fn find<'volume>(directory: &Directory<'volume>, name: &str) -> Result<Entry<'volume>> {
+    for entry in directory.iter() {
+        let entry = entry.map_err(error)?;
+
+        if equivalent(&entry.file_name(), name) || equivalent(&entry.short_file_name(), name) {
+            return Ok(entry);
+        }
+    }
+
+    Err(Error::NotFound)
+}
+
+/// Compares the Unicode case folds used by the FAT core.
+fn equivalent(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+        || left
+            .chars()
+            .flat_map(char::to_uppercase)
+            .eq(right.chars().flat_map(char::to_uppercase))
+}
+
+/// Checks the VFS component and translates it to the FAT library's UTF-8 API.
+fn component(name: &[u8]) -> Result<&str> {
+    super::path::validate_leaf_name(name)?;
+    str::from_utf8(name).map_err(|_| Error::InvalidArgument)
+}
+
+/// Maps a FAT directory or ordinary file to its VFS type.
+fn kind(entry: &Entry<'_>) -> VnodeKind {
+    if entry.is_dir() {
+        VnodeKind::Directory
     } else {
-        Some(Arc::from(name.into_bytes().into_boxed_slice()))
+        VnodeKind::Regular
     }
 }
 
-fn short_checksum(short: &[u8; 11]) -> u8 {
-    short
-        .iter()
-        .fold(0u8, |sum, byte| sum.rotate_right(1).wrapping_add(*byte))
+/// Reads across cluster boundaries until the buffer fills or EOF is reached.
+fn read_bytes(file: &mut File<'_>, mut bytes: &mut [u8]) -> Result<usize> {
+    let mut total = 0;
+
+    while !bytes.is_empty() {
+        match file.read(bytes).map_err(error) {
+            Ok(0) => break,
+            Ok(count) => {
+                total += count;
+                bytes = &mut bytes[count..];
+            }
+            Err(_) if total != 0 => break,
+            Err(failure) => return Err(failure),
+        }
+    }
+
+    Ok(total)
 }
 
-fn names_equal(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .all(|(left, right)| left.eq_ignore_ascii_case(right))
+/// Writes across clusters and reports completed bytes if allocation or I/O fails.
+fn write_bytes(file: &mut File<'_>, mut bytes: &[u8]) -> Result<usize> {
+    let mut total = 0;
+
+    while !bytes.is_empty() {
+        match file.write(bytes).map_err(error) {
+            Ok(0) if total == 0 => return Err(Error::NoSpace),
+            Ok(0) => break,
+            Ok(count) => {
+                total += count;
+                bytes = &bytes[count..];
+            }
+            Err(_) if total != 0 => break,
+            Err(failure) => return Err(failure),
+        }
+    }
+
+    Ok(total)
 }
 
-fn le16(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+/// Shrinks and publishes the file length after releasing unused clusters.
+fn shrink(file: &mut File<'_>, size: u64) -> Result<()> {
+    file.seek(SeekFrom::Start(size)).map_err(error)?;
+    file.truncate().map_err(error)?;
+    file.flush().map_err(error)
 }
 
-fn le32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap_or([0; 4]))
+/// Writes zeros to extend a FAT file through a newly reachable byte range.
+fn extend(file: &mut File<'_>, mut length: u64) -> Result<()> {
+    let zeros = [0; 4096];
+
+    while length != 0 {
+        let count = length.min(zeros.len() as u64) as usize;
+        file.write_all(&zeros[..count]).map_err(error)?;
+        length -= count as u64;
+    }
+
+    Ok(())
 }
 
-fn zeroed(length: usize) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(length)
-        .map_err(|_| Error::OutOfMemory)?;
-    bytes.resize(length, 0);
-    Ok(bytes)
+/// Returns the number of days in a Gregorian month.
+fn month_length(year: u16, month: u16) -> i64 {
+    match month {
+        2 => {
+            28 + i64::from(
+                year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)),
+            )
+        }
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Converts Unix nanoseconds to FAT's limited calendar range.
+fn timestamp(ns: i64) -> DateTime {
+    const FIRST_DAY: i64 = 315_532_800;
+    const LAST_SECOND: i64 = 4_354_819_199;
+    let seconds = ns.div_euclid(1_000_000_000).clamp(FIRST_DAY, LAST_SECOND);
+    let mut days = (seconds - FIRST_DAY) / 86_400;
+    let mut year = 1980;
+    let mut month = 1;
+
+    loop {
+        let length = 337 + month_length(year, 2);
+        if days < length {
+            break;
+        }
+        days -= length;
+        year += 1;
+    }
+
+    while days >= month_length(year, month) {
+        days -= month_length(year, month);
+        month += 1;
+    }
+
+    let day = seconds % 86_400;
+    DateTime::new(
+        Date::new(year, month, days as u16 + 1),
+        Time::new(
+            (day / 3600) as u16,
+            (day / 60 % 60) as u16,
+            (day % 60) as u16,
+            0,
+        ),
+    )
+}
+
+/// Converts a valid FAT calendar date to Unix nanoseconds.
+fn nanos(value: DateTime) -> i64 {
+    let Date {
+        year, month, day, ..
+    } = value.date;
+
+    if !(1980..=2107).contains(&year)
+        || !(1..=12).contains(&month)
+        || day == 0
+        || i64::from(day) > month_length(year, month)
+    {
+        return 0;
+    }
+
+    let years: i64 = (1980..year).map(|year| 337 + month_length(year, 2)).sum();
+    let months: i64 = (1..month).map(|month| month_length(year, month)).sum();
+    let seconds = 315_532_800
+        + (years + months + i64::from(day) - 1) * 86_400
+        + i64::from(value.time.hour) * 3600
+        + i64::from(value.time.min) * 60
+        + i64::from(value.time.sec);
+    seconds * 1_000_000_000
+}
+
+/// Preserves errors from the mounted FAT volume and block adapter.
+fn error(failure: fatfs::Error<Error>) -> Error {
+    match failure {
+        fatfs::Error::Io(error) => error,
+        fatfs::Error::NotFound => Error::NotFound,
+        fatfs::Error::AlreadyExists => Error::AlreadyExists,
+        fatfs::Error::DirectoryIsNotEmpty => Error::NotEmpty,
+        fatfs::Error::NotEnoughSpace => Error::NoSpace,
+        fatfs::Error::InvalidFileNameLength => Error::NameTooLong,
+        fatfs::Error::UnsupportedFileNameCharacter | fatfs::Error::InvalidInput => {
+            Error::InvalidArgument
+        }
+        _ => Error::Io,
+    }
 }

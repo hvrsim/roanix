@@ -1,932 +1,781 @@
-//! Read-only ext4 filesystem driver.
+//! Ext4 VFS adapter.
 //!
-//! The first implementation deliberately accepts a narrow, explicit feature
-//! set: extent-mapped files, typed directory entries, ordinary sparse files,
-//! and fast or extent-backed symbolic links. Journals, indexed directories,
-//! bigalloc, encryption, inline data, and metadata checksums are rejected at
-//! mount time instead of being interpreted partially.
+//! The ext4 core owns allocation, checksums, and journal transactions. One
+//! sleepable mutex serializes core operations per volume. Inode numbers are
+//! stable across rename. The last live vnode reaps a zero-link inode.
 
 use alloc::{
     boxed::Box,
+    collections::BTreeMap,
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::any::Any;
+use core::{
+    any::Any,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+use rsext4::{
+    BlockIo, Clock, DeviceCapabilities, DeviceGeometry, DirectoryCursor, DirectoryEntryType,
+    Ext4Error, Ext4ErrorKind, Ext4Result, Ext4Timestamp, FileName, FilePermissions, InodeInfo,
+    InodeMetadataUpdate, InodeNumber, MountOptions, MountServices, MountedServices,
+    MutationContext, NoopObserver, RenameOptions, SectorId, UnlinkOutcome,
+};
 
 use crate::{
     device::block::{BlockClaim, BlockDevice},
     mem::{IoSink, IoSource, VmObject},
-    sys::sync::Once,
+    sys::{
+        clock,
+        sync::{Mutex, Once},
+    },
 };
 
 use super::{
     Error, Result,
+    io::{MappedFile, MappedPager, staged_read, staged_write, zeroed},
     vnode::{
         CreateKind, DirEntry, FileSystem, FilesystemId, NodeId, Permissions, SetAttr, StatFs,
         Vnode, VnodeAttr, VnodeCache, VnodeKey, VnodeKind, VnodeOps,
     },
 };
 
-const EXT4_NAME: &str = "ext4";
-const SUPER_OFFSET: u64 = 1024;
-const SUPER_SIZE: usize = 1024;
-const SUPER_MAGIC: u16 = 0xef53;
-const ROOT_INODE: u64 = 2;
-const EXTENT_MAGIC: u16 = 0xf30a;
-const EXTENTS_FLAG: u32 = 0x0008_0000;
-const DIRECTORY_CURSOR_BASE: u64 = 2;
+/// Sector adapter backed by the mount's read or write claim.
+struct Disk(BlockClaim);
 
-const MODE_TYPE: u16 = 0xf000;
-const MODE_FIFO: u16 = 0x1000;
-const MODE_CHARACTER: u16 = 0x2000;
-const MODE_DIRECTORY: u16 = 0x4000;
-const MODE_BLOCK: u16 = 0x6000;
-const MODE_REGULAR: u16 = 0x8000;
-const MODE_SYMLINK: u16 = 0xa000;
-const MODE_SOCKET: u16 = 0xc000;
+impl BlockIo for Disk {
+    /// Writes exact sectors through the mount's claim.
+    fn write(&mut self, bytes: &[u8], sector: SectorId, count: u32) -> Ext4Result<()> {
+        self.0
+            .write_blocks(sector.raw(), count, bytes)
+            .map_err(|failure| match failure {
+                crate::device::Error::ReadOnly => Ext4Error::read_only(),
+                _ => Ext4Error::io(),
+            })
+    }
 
-const COMPAT_DIRECTORY_INDEX: u32 = 0x0020;
-const INCOMPAT_FILETYPE: u32 = 0x0002;
-const INCOMPAT_RECOVER: u32 = 0x0004;
-const INCOMPAT_EXTENTS: u32 = 0x0040;
-const INCOMPAT_64BIT: u32 = 0x0080;
-const INCOMPAT_FLEX_BG: u32 = 0x0200;
-const SUPPORTED_INCOMPAT: u32 =
-    INCOMPAT_FILETYPE | INCOMPAT_EXTENTS | INCOMPAT_64BIT | INCOMPAT_FLEX_BG;
-const RO_COMPAT_SPARSE_SUPER: u32 = 0x0001;
-const RO_COMPAT_LARGE_FILE: u32 = 0x0002;
-const RO_COMPAT_HUGE_FILE: u32 = 0x0008;
-const RO_COMPAT_DIR_NLINK: u32 = 0x0020;
-const RO_COMPAT_EXTRA_ISIZE: u32 = 0x0040;
-const SUPPORTED_RO_COMPAT: u32 = RO_COMPAT_SPARSE_SUPER
-    | RO_COMPAT_LARGE_FILE
-    | RO_COMPAT_HUGE_FILE
-    | RO_COMPAT_DIR_NLINK
-    | RO_COMPAT_EXTRA_ISIZE;
+    /// Reads exact sectors through the block layer.
+    fn read(&mut self, bytes: &mut [u8], sector: SectorId, count: u32) -> Ext4Result<()> {
+        self.0
+            .device()
+            .read_blocks(sector.raw(), count, bytes)
+            .map_err(|_| Ext4Error::io())
+    }
 
-struct Geometry {
-    block_size: u32,
-    block_count: u64,
-    free_blocks: u64,
-    inode_count: u64,
-    free_inodes: u64,
-    inodes_per_group: u32,
-    inode_size: u16,
-    group_count: usize,
-    inode_tables: Vec<u64>,
+    /// Supplies hardware sector geometry for journal and filesystem I/O.
+    fn geometry(&self) -> DeviceGeometry {
+        let disk = self.0.device();
+        DeviceGeometry::new(disk.logical_block_size(), disk.block_count())
+    }
+
+    /// Advertises only the durability operations supported by this adapter.
+    fn capabilities(&self) -> DeviceCapabilities {
+        DeviceCapabilities {
+            flush: self.0.device().supports_flush(),
+            ..DeviceCapabilities::default()
+        }
+    }
+
+    /// Waits for pending device writes to become durable.
+    fn flush(&mut self) -> Ext4Result<()> {
+        self.0.device().flush().map_err(|_| Ext4Error::io())
+    }
 }
 
-#[derive(Clone, Copy)]
-struct Extent {
-    logical: u32,
-    physical: u64,
-    length: u32,
-    initialized: bool,
+/// Realtime source for on-disk ext4 timestamps.
+struct WallClock;
+
+impl Clock for WallClock {
+    /// Returns the kernel realtime clock in ext4's seconds and nanoseconds representation.
+    fn now(&self) -> Ext4Result<Ext4Timestamp> {
+        Ok(timestamp(
+            i64::try_from(clock::realtime_ns()).unwrap_or(i64::MAX),
+        ))
+    }
 }
 
-struct Inode {
-    number: u64,
-    kind: VnodeKind,
-    mode: u16,
-    uid: u32,
-    gid: u32,
-    size: u64,
-    links: u16,
-    accessed_ns: i64,
-    modified_ns: i64,
-    changed_ns: i64,
-    extents: Vec<Extent>,
-    inline_symlink: Option<Box<[u8]>>,
-}
+/// Serialized ext4 filesystem and its injected runtime services.
+type Core = rsext4::Ext4<Disk, MountedServices<(), NoopObserver>>;
 
-/// One mounted ext4 volume.
-pub struct Ext4 {
+/// One ext4 mount and its I/O mode.
+pub(super) struct Ext4 {
     id: FilesystemId,
-    claim: BlockClaim,
-    geometry: Geometry,
+    read_only: bool,
+    core: Mutex<Core>,
     root: Once<Vnode>,
-    cache: VnodeCache,
-    metadata: Arc<VmObject>,
-    objects: super::cache::ObjectCache,
+    nodes: VnodeCache,
 }
 
-struct Ext4Node {
+/// One stable ext4 inode, including a zero-link inode held open by clients.
+struct Node {
     filesystem: Weak<Ext4>,
-    inode: Inode,
-    parent: Option<Vnode>,
+    number: InodeNumber,
+    orphan: AtomicBool,
+    mapping: MappedFile,
+    cookies: Mutex<Cookies>,
+}
+
+/// Converts indexed directory hash positions into stable VFS cookies.
+#[derive(Default)]
+struct Cookies {
+    uids: BTreeMap<(u32, u32, u32), u64>,
+    indexed: Vec<DirectoryCursor>,
+}
+
+/// Bit separating indexed cookies from linear offsets in a signed file offset.
+const INDEXED_COOKIE: u64 = 1 << 62;
+
+/// Exhausted directory position representable by the seek ABI.
+const END_COOKIE: u64 = i64::MAX as u64;
+
+impl Cookies {
+    /// Recovers the backend position named by a previously issued cookie.
+    fn decode(&self, cookie: u64) -> Result<DirectoryCursor> {
+        match cookie {
+            0 => Ok(DirectoryCursor::Start),
+            END_COOKIE => Ok(DirectoryCursor::End),
+            number if number & INDEXED_COOKIE != 0 => self
+                .indexed
+                .get((number & !INDEXED_COOKIE) as usize)
+                .copied()
+                .ok_or(Error::InvalidArgument),
+            number => Ok(DirectoryCursor::Linear { offset: number - 1 }),
+        }
+    }
+
+    /// Publishes a resumable position without discarding hash collision information.
+    fn encode(&mut self, cursor: DirectoryCursor) -> Result<u64> {
+        match cursor {
+            DirectoryCursor::Start => Ok(0),
+            DirectoryCursor::End => Ok(END_COOKIE),
+            DirectoryCursor::Linear { offset } => offset
+                .checked_add(1)
+                .filter(|end| *end < INDEXED_COOKIE)
+                .ok_or(Error::FileTooLarge),
+            DirectoryCursor::HTree {
+                major,
+                minor,
+                collision,
+            } => {
+                let key = (major, minor, collision);
+                if let Some(cookie) = self.uids.get(&key) {
+                    return Ok(*cookie);
+                }
+
+                self.indexed
+                    .try_reserve(1)
+                    .map_err(|_| Error::OutOfMemory)?;
+                let cookie = INDEXED_COOKIE | self.indexed.len() as u64;
+                self.indexed.push(cursor);
+                self.uids.insert(key, cookie);
+                Ok(cookie)
+            }
+        }
+    }
 }
 
 impl Ext4 {
-    /// Probes and mounts a compatible ext4 volume on `device`.
-    pub fn new(device: Arc<BlockDevice>) -> Result<Arc<Self>> {
-        let claim = device.claim().map_err(Error::from)?;
-        let mut superblock = [0u8; SUPER_SIZE];
-        read_exact(&device, SUPER_OFFSET, &mut superblock)?;
-        let mut geometry = parse_superblock(&superblock, device.size_bytes())?;
-        geometry.inode_tables = read_inode_tables(&device, &superblock, &geometry)?;
-
+    /// Claims the volume and opens its root. Read-only mounts skip journal replay.
+    pub(super) fn new(device: Arc<BlockDevice>, read_only: bool) -> Result<Arc<Self>> {
+        let (claim, options) = if read_only {
+            (device.claim(), MountOptions::read_only_no_journal_replay())
+        } else {
+            (device.claim_writable(), MountOptions::read_write())
+        };
+        let services = MountServices::new(WallClock, (), NoopObserver);
+        let mut core =
+            Core::mount(Disk(claim.map_err(Error::from)?), services, options).map_err(error)?;
+        let root_number = core.root_inode();
+        let info = core.inode(root_number).map_err(error)?;
         let filesystem = Arc::new(Self {
             id: FilesystemId::allocate(),
-            metadata: super::io::metadata_object(&device)?,
-            claim,
-            geometry,
+            read_only,
+            core: Mutex::new(core),
             root: Once::new(),
-            cache: VnodeCache::new(),
-            objects: super::cache::ObjectCache::new(),
+            nodes: VnodeCache::new(),
         });
-        let inode = filesystem.read_inode(ROOT_INODE)?;
-        if inode.kind != VnodeKind::Directory {
-            return Err(Error::InvalidArgument);
-        }
-        let root = Vnode::new(
-            VnodeKey {
-                filesystem: filesystem.id,
-                node: NodeId::new(ROOT_INODE),
-            },
-            VnodeKind::Directory,
-            Box::new(Ext4Node {
-                filesystem: Arc::downgrade(&filesystem),
-                inode,
-                parent: None,
-            }),
-        );
+        let root = filesystem.node(info)?;
         filesystem.root.call_once(|| root);
         Ok(filesystem)
     }
 
-    fn device(&self) -> &Arc<BlockDevice> {
-        self.claim.device()
-    }
-
-    fn block_offset(&self, block: u64) -> Result<u64> {
-        if block >= self.geometry.block_count {
-            return Err(Error::Io);
-        }
-        block
-            .checked_mul(u64::from(self.geometry.block_size))
-            .ok_or(Error::Io)
-    }
-
-    fn read_block(&self, block: u64) -> Result<Vec<u8>> {
-        let mut bytes = zeroed(self.geometry.block_size as usize)?;
-        self.metadata
-            .read_at(self.block_offset(block)?, &mut bytes)
-            .map_err(Error::from)?;
-        Ok(bytes)
-    }
-
-    fn read_inode(&self, number: u64) -> Result<Inode> {
-        if number == 0 || number > self.geometry.inode_count {
-            return Err(Error::NotFound);
-        }
-        let index = number - 1;
-        let group = index / u64::from(self.geometry.inodes_per_group);
-        let within = index % u64::from(self.geometry.inodes_per_group);
-        let table = *self
-            .geometry
-            .inode_tables
-            .get(usize::try_from(group).map_err(|_| Error::Io)?)
-            .ok_or(Error::Io)?;
-        let offset = self
-            .block_offset(table)?
-            .checked_add(within * u64::from(self.geometry.inode_size))
-            .ok_or(Error::Io)?;
-        let mut bytes = zeroed(self.geometry.inode_size.into())?;
-        self.metadata
-            .read_at(offset, &mut bytes)
-            .map_err(Error::from)?;
-
-        let mode = le16(&bytes, 0)?;
-        let kind = mode_kind(mode)?;
-        let links = le16(&bytes, 26)?;
-        if links == 0 {
-            return Err(Error::NotFound);
-        }
-        let size = u64::from(le32(&bytes, 4)?) | (u64::from(le32(&bytes, 108)?) << 32);
-        let flags = le32(&bytes, 32)?;
-        let blocks = le32(&bytes, 28)?;
-        let block_bytes = bytes.get(40..100).ok_or(Error::Io)?;
-        let fast_symlink = kind == VnodeKind::Symlink && size <= 60 && blocks == 0;
-        let inline_symlink = if fast_symlink {
-            let length = usize::try_from(size).map_err(|_| Error::FileTooLarge)?;
-            Some(Box::from(block_bytes.get(..length).ok_or(Error::Io)?))
-        } else {
-            None
-        };
-
-        let mut extents = Vec::new();
-        if size != 0 && !fast_symlink {
-            if flags & EXTENTS_FLAG == 0 {
-                return Err(Error::Unsupported);
-            }
-            self.collect_extents(block_bytes, None, &mut extents)?;
-            extents.sort_unstable_by_key(|extent| extent.logical);
-            validate_extents(&extents, self.geometry.block_count)?;
-        }
-
-        Ok(Inode {
-            number,
-            kind,
-            mode: mode & 0o7777,
-            uid: u32::from(le16(&bytes, 2)?) | (u32::from(le16(&bytes, 120)?) << 16),
-            gid: u32::from(le16(&bytes, 24)?) | (u32::from(le16(&bytes, 122)?) << 16),
-            size,
-            links,
-            accessed_ns: seconds_ns(le32(&bytes, 8)?),
-            changed_ns: seconds_ns(le32(&bytes, 12)?),
-            modified_ns: seconds_ns(le32(&bytes, 16)?),
-            extents,
-            inline_symlink,
-        })
-    }
-
-    fn collect_extents(
-        &self,
-        bytes: &[u8],
-        expected_depth: Option<u16>,
-        output: &mut Vec<Extent>,
-    ) -> Result<()> {
-        if le16(bytes, 0)? != EXTENT_MAGIC {
-            return Err(Error::Io);
-        }
-        let entries = usize::from(le16(bytes, 2)?);
-        let maximum = usize::from(le16(bytes, 4)?);
-        let depth = le16(bytes, 6)?;
-        if expected_depth.is_some_and(|expected| expected != depth) || depth > 5 {
-            return Err(Error::Io);
-        }
-        let capacity = bytes.len().saturating_sub(12) / 12;
-        if entries > maximum || maximum > capacity {
-            return Err(Error::Io);
-        }
-        output
-            .try_reserve(entries)
-            .map_err(|_| Error::OutOfMemory)?;
-
-        let mut previous = None;
-        for index in 0..entries {
-            let offset = 12 + index * 12;
-            let logical = le32(bytes, offset)?;
-            if previous.is_some_and(|value| logical <= value) {
-                return Err(Error::Io);
-            }
-            previous = Some(logical);
-            if depth == 0 {
-                let raw_length = le16(bytes, offset + 4)?;
-                if raw_length == 0 {
-                    return Err(Error::Io);
-                }
-                let initialized = raw_length <= 0x8000;
-                let length = if raw_length > 0x8000 {
-                    u32::from(raw_length - 0x8000)
-                } else {
-                    u32::from(raw_length)
-                };
-                let physical = u64::from(le32(bytes, offset + 8)?)
-                    | (u64::from(le16(bytes, offset + 6)?) << 32);
-                output.push(Extent {
-                    logical,
-                    physical,
-                    length,
-                    initialized,
-                });
-            } else {
-                let child = u64::from(le32(bytes, offset + 4)?)
-                    | (u64::from(le16(bytes, offset + 8)?) << 32);
-                let child_bytes = self.read_block(child)?;
-                self.collect_extents(&child_bytes, Some(depth - 1), output)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn vnode(self: &Arc<Self>, number: u64, parent: &Vnode) -> Result<Vnode> {
-        self.cache.get_or_create(number, || {
-            let inode = self.read_inode(number)?;
+    /// Gets or creates the unique live vnode for an allocated inode.
+    fn node(self: &Arc<Self>, info: InodeInfo) -> Result<Vnode> {
+        let number = info.number;
+        let kind = vnode_kind(info.file_type())?;
+        self.nodes.get_or_create(number.as_u64(), || {
             Ok(Vnode::new(
-                VnodeKey {
-                    filesystem: self.id,
-                    node: NodeId::new(number),
-                },
-                inode.kind,
-                Box::new(Ext4Node {
+                self.key(number),
+                kind,
+                Box::new(Node {
                     filesystem: Arc::downgrade(self),
-                    inode,
-                    parent: Some(parent.clone()),
+                    number,
+                    orphan: AtomicBool::new(false),
+                    mapping: MappedFile::new(),
+                    cookies: Mutex::new(Cookies::default()),
                 }),
             ))
         })
     }
 
-    fn extent_at<'a>(&self, extents: &'a [Extent], logical: u32) -> Option<&'a Extent> {
-        let index = extents.partition_point(|extent| extent.logical <= logical);
-        let extent = extents.get(index.checked_sub(1)?)?;
-        (logical < extent.logical.checked_add(extent.length)?).then_some(extent)
-    }
-
-    fn next_extent(&self, extents: &[Extent], logical: u32) -> Option<u32> {
-        extents
-            .get(extents.partition_point(|extent| extent.logical <= logical))
-            .map(|extent| extent.logical)
-    }
-
-    fn read_data(&self, inode: &Inode, offset: u64, sink: &mut IoSink<'_>) -> Result<usize> {
-        if offset >= inode.size || sink.is_empty() {
-            return Ok(0);
+    /// Builds the VFS identity of an ext4 inode.
+    fn key(&self, number: InodeNumber) -> VnodeKey {
+        VnodeKey {
+            filesystem: self.id,
+            node: NodeId::new(number.as_u64()),
         }
-        let length = sink
-            .len()
-            .min(usize::try_from(inode.size - offset).unwrap_or(usize::MAX));
-        let block_size = u64::from(self.geometry.block_size);
-        let mut done = 0usize;
-        while done < length {
-            let at = offset.checked_add(done as u64).ok_or(Error::Io)?;
-            let logical = u32::try_from(at / block_size).map_err(|_| Error::FileTooLarge)?;
-            let within = at % block_size;
-            if let Some(extent) = self.extent_at(&inode.extents, logical) {
-                let available = u64::from(extent.logical + extent.length - logical)
-                    .checked_mul(block_size)
-                    .and_then(|bytes| bytes.checked_sub(within))
-                    .ok_or(Error::Io)?;
-                let take = (length - done).min(usize::try_from(available).unwrap_or(usize::MAX));
-                if extent.initialized {
-                    let physical = extent
-                        .physical
-                        .checked_add(u64::from(logical - extent.logical))
-                        .ok_or(Error::Io)?;
-                    let disk_offset = self
-                        .block_offset(physical)?
-                        .checked_add(within)
-                        .ok_or(Error::Io)?;
-                    if inode.kind == VnodeKind::Directory {
-                        let mut target = sink.slice(done, take).map_err(Error::from)?;
-                        if self
-                            .metadata
-                            .read_into(disk_offset, &mut target)
-                            .map_err(Error::from)?
-                            != take
-                        {
-                            return Err(Error::Io);
-                        }
-                    } else {
-                        self.read_into_sink(disk_offset, sink, done, take)?;
-                    }
-                } else {
-                    sink.fill_zero(done, take).map_err(Error::from)?;
-                }
-                done += take;
-            } else {
-                let next = self.next_extent(&inode.extents, logical);
-                let hole_end = next.map_or(inode.size, |block| u64::from(block) * block_size);
-                let take = (length - done)
-                    .min(usize::try_from(hole_end.saturating_sub(at)).unwrap_or(usize::MAX));
-                if take == 0 {
-                    return Err(Error::Io);
-                }
-                sink.fill_zero(done, take).map_err(Error::from)?;
-                done += take;
-            }
-        }
-        Ok(done)
-    }
-
-    fn read_into_sink(
-        &self,
-        disk_offset: u64,
-        sink: &mut IoSink<'_>,
-        sink_offset: usize,
-        length: usize,
-    ) -> Result<()> {
-        let mut copied = 0usize;
-        let mut buffer = [0u8; 1024];
-        while copied < length {
-            let mut window = sink
-                .window(sink_offset + copied, (length - copied).min(buffer.len()))
-                .map_err(Error::from)?;
-            if window.is_empty() {
-                return Err(Error::InvalidArgument);
-            }
-            let count = window.len();
-            read_exact(
-                self.device(),
-                disk_offset.checked_add(copied as u64).ok_or(Error::Io)?,
-                &mut buffer[..count],
-            )?;
-            window.copy_from_slice(&buffer[..count]);
-            copied += count;
-        }
-        Ok(())
-    }
-
-    /// Walk borrowed names in disk order. A false visitor result stops I/O.
-    fn visit_directory(
-        &self,
-        inode: &Inode,
-        start: u64,
-        mut visit: impl FnMut(&[u8], u64, Option<VnodeKind>, u64) -> Result<bool>,
-    ) -> Result<()> {
-        if inode.kind != VnodeKind::Directory {
-            return Err(Error::NotDirectory);
-        }
-        if start >= inode.size {
-            return Ok(());
-        }
-        let block_size = self.geometry.block_size as usize;
-        let mut bytes = zeroed(block_size)?;
-        // Cookies are byte offsets. Resume at the containing block rather
-        // than scanning the directory prefix on every getdents batch.
-        let mut offset = start / block_size as u64 * block_size as u64;
-        while offset < inode.size {
-            let length = block_size.min(usize::try_from(inode.size - offset).unwrap_or(usize::MAX));
-            if self.read_data(inode, offset, &mut IoSink::kernel(&mut bytes[..length]))? != length {
-                return Err(Error::Io);
-            }
-            let mut position = 0usize;
-            while position < length {
-                let record = bytes[..length].get(position..).ok_or(Error::Io)?;
-                let number = u64::from(le32(record, 0)?);
-                let record_length = usize::from(le16(record, 4)?);
-                let name_length = usize::from(*record.get(6).ok_or(Error::Io)?);
-                if record_length < 8
-                    || !record_length.is_multiple_of(4)
-                    || position + record_length > length
-                    || name_length > record_length - 8
-                {
-                    return Err(Error::Io);
-                }
-                if number != 0 {
-                    if number > self.geometry.inode_count {
-                        return Err(Error::Io);
-                    }
-                    let name = record.get(8..8 + name_length).ok_or(Error::Io)?;
-                    if name.is_empty() || name.contains(&b'/') || name.contains(&0) {
-                        return Err(Error::Io);
-                    }
-                    let entry_offset = offset + position as u64;
-                    if entry_offset >= start && name != b"." && name != b".." {
-                        let kind = match record[7] {
-                            0 => None,
-                            1 => Some(VnodeKind::Regular),
-                            2 => Some(VnodeKind::Directory),
-                            3 => Some(VnodeKind::CharacterDevice),
-                            4 => Some(VnodeKind::BlockDevice),
-                            5 => Some(VnodeKind::Fifo),
-                            6 => Some(VnodeKind::Socket),
-                            7 => Some(VnodeKind::Symlink),
-                            _ => return Err(Error::Io),
-                        };
-                        let next = entry_offset
-                            .checked_add(record_length as u64)
-                            .ok_or(Error::Io)?;
-                        if !visit(name, number, kind, next)? {
-                            return Ok(());
-                        }
-                    }
-                }
-                position += record_length;
-            }
-            offset = offset.checked_add(length as u64).ok_or(Error::Io)?;
-        }
-        Ok(())
     }
 }
 
 impl FileSystem for Ext4 {
-    fn read_only(&self) -> bool {
-        true
-    }
+    /// Returns the unique identity of this mount's inode space.
     fn id(&self) -> FilesystemId {
         self.id
     }
 
-    fn name(&self) -> &'static str {
-        EXT4_NAME
+    /// Reports the native format name.
+    fn name(&self) -> &str {
+        "ext4"
     }
 
+    /// Returns the mounted root vnode.
     fn root(&self) -> Vnode {
-        self.root.get().cloned().expect("ext4: root initialized")
+        self.root.get().expect("ext4 root initialized").clone()
     }
 
+    /// Reports current allocation counters.
     fn statfs(&self) -> StatFs {
-        let block_size = u64::from(self.geometry.block_size);
+        let stats = self.core.lock().statfs();
         StatFs {
             filesystem_type: 0xef53,
-            block_size,
-            total_bytes: self.geometry.block_count.saturating_mul(block_size),
-            used_bytes: self
-                .geometry
-                .block_count
-                .saturating_sub(self.geometry.free_blocks)
-                .saturating_mul(block_size),
-            total_nodes: self.geometry.inode_count,
-            used_nodes: self
-                .geometry
-                .inode_count
-                .saturating_sub(self.geometry.free_inodes),
+            block_size: stats.block_size,
+            total_bytes: stats.total_blocks.saturating_mul(stats.block_size),
+            used_bytes: stats
+                .total_blocks
+                .saturating_sub(stats.free_blocks)
+                .saturating_mul(stats.block_size),
+            total_nodes: u64::from(stats.total_inodes),
+            used_nodes: u64::from(stats.total_inodes.saturating_sub(stats.free_inodes)),
         }
     }
 
+    fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Commits pending transactions and flushes the device.
     fn sync(&self) -> Result<()> {
-        self.device().flush().map_err(Error::from)
+        if self.read_only {
+            return Ok(());
+        }
+        self.core.lock().sync().map_err(error)
     }
 }
 
-impl Ext4Node {
+impl Drop for Ext4 {
+    /// Finalizes the mount before releasing its device claim.
+    fn drop(&mut self) {
+        if let Err(failure) = self.core.get_mut().unmount() {
+            log::error!("ext4 unmount: {failure}");
+        }
+    }
+}
+
+impl Node {
+    /// Pins the volume around an inode operation.
     fn filesystem(&self) -> Result<Arc<Ext4>> {
         self.filesystem.upgrade().ok_or(Error::Io)
     }
 
-    fn require_directory(&self) -> Result<()> {
-        if self.inode.kind == VnodeKind::Directory {
-            Ok(())
-        } else {
-            Err(Error::NotDirectory)
+    fn writable_filesystem(&self) -> Result<Arc<Ext4>> {
+        let filesystem = self.filesystem()?;
+        if filesystem.read_only() {
+            return Err(Error::ReadOnly);
+        }
+        Ok(filesystem)
+    }
+
+    /// Converts core inode metadata to the VFS representation.
+    fn attributes(&self, key: VnodeKey, kind: VnodeKind, info: InodeInfo) -> VnodeAttr {
+        VnodeAttr {
+            key,
+            kind,
+            uid: info.uid,
+            gid: info.gid,
+            size: info.size,
+            links: u64::from(info.links),
+            mode: info.mode & 0o7777,
+            accessed_ns: i64::from(info.atime as i32) * 1_000_000_000,
+            modified_ns: i64::from(info.mtime as i32) * 1_000_000_000,
+            changed_ns: i64::from(info.ctime as i32) * 1_000_000_000,
+        }
+    }
+
+    /// Handles zero-link publication while the VFS still pins the destination vnode.
+    fn mark_orphan(vnode: &Vnode, outcome: UnlinkOutcome) {
+        if outcome.requires_reap() {
+            let node = vnode
+                .operations_as::<Self>()
+                .expect("ext4 orphan backend identity");
+            debug_assert_eq!(node.number, outcome.inode);
+            node.orphan.store(true, Ordering::Release);
+        }
+    }
+
+    /// Clears privilege bits before changing a file's contents.
+    fn clear_set_id(&self, core: &mut Core, info: InodeInfo) -> Result<()> {
+        if info.mode & 0o6000 != 0 {
+            let mode = FilePermissions::new(info.mode & 0o1777).map_err(error)?;
+            core.update_inode_metadata(
+                self.number,
+                InodeMetadataUpdate {
+                    permissions: Some(mode),
+                    ..Default::default()
+                },
+            )
+            .map_err(error)?;
+        }
+
+        Ok(())
+    }
+
+    /// Serializes the transfer and append offset without faulting user pages
+    /// under the filesystem lock.
+    fn write(&self, offset: Option<u64>, source: &IoSource<'_>) -> Result<(usize, u64)> {
+        let filesystem = self.writable_filesystem()?;
+        let _writer = self.mapping.transfer.write();
+        let info = filesystem.core.lock().inode(self.number).map_err(error)?;
+
+        if info.file_type() != DirectoryEntryType::RegularFile {
+            return Err(Error::Unsupported);
+        }
+
+        let offset = offset.unwrap_or(info.size);
+        offset
+            .checked_add(source.len() as u64)
+            .ok_or(Error::FileTooLarge)?;
+
+        let mut length = info.size;
+        let count = staged_write(source, |done, bytes| {
+            let mut core = filesystem.core.lock();
+            if done == 0 {
+                self.clear_set_id(&mut core, info)?;
+            }
+
+            let start = offset + done as u64;
+            let end = start + bytes.len() as u64;
+            let written = core.write_inode(self.number, start, bytes).map_err(error);
+            length = if written.is_ok() {
+                length.max(end)
+            } else {
+                core.inode(self.number).map_or(length, |inode| inode.size)
+            };
+
+            self.mapping.refresh(start, end, length);
+            written.map(|()| bytes.len())
+        })?;
+
+        Ok((count, offset + count as u64))
+    }
+}
+
+impl Drop for Node {
+    /// Returns the orphan's blocks and inode after the last vnode reference expires.
+    fn drop(&mut self) {
+        if *self.orphan.get_mut()
+            && let Some(filesystem) = self.filesystem.upgrade()
+            && let Err(failure) = filesystem.core.lock().reap_unlinked_inode(self.number)
+        {
+            log::error!(
+                "ext4 could not reclaim inode {}: {failure}",
+                self.number.raw()
+            );
         }
     }
 }
 
-impl VnodeOps for Ext4Node {
+impl VnodeOps for Node {
+    /// Supports checked downcasts within this adapter.
     fn as_any(&self) -> &dyn Any {
         self
     }
 
+    /// Reads the latest inode attributes under the volume lock.
     fn getattr(&self, vnode: &Vnode) -> Result<VnodeAttr> {
-        Ok(VnodeAttr {
-            uid: self.inode.uid,
-            gid: self.inode.gid,
-            key: vnode.key(),
-            kind: self.inode.kind,
-            size: self.inode.size,
-            links: u64::from(self.inode.links),
-            mode: self.inode.mode,
-            accessed_ns: self.inode.accessed_ns,
-            modified_ns: self.inode.modified_ns,
-            changed_ns: self.inode.changed_ns,
-        })
+        let info = self
+            .filesystem()?
+            .core
+            .lock()
+            .inode(self.number)
+            .map_err(error)?;
+        Ok(self.attributes(vnode.key(), vnode.kind(), info))
     }
 
-    fn setattr(&self, _vnode: &Vnode, _attr: SetAttr) -> Result<()> {
-        Err(Error::ReadOnly)
-    }
+    /// Updates length, ownership, permissions, or timestamps.
+    fn setattr(&self, vnode: &Vnode, attr: SetAttr) -> Result<()> {
+        let filesystem = self.writable_filesystem()?;
+        let _writer = self.mapping.transfer.write();
+        let mut core = filesystem.core.lock();
+        let info = core.inode(self.number).map_err(error)?;
+        let owner = (attr.uid.is_some() || attr.gid.is_some())
+            .then_some((attr.uid.unwrap_or(info.uid), attr.gid.unwrap_or(info.gid)));
+        let permissions = attr
+            .mode
+            .map(FilePermissions::new)
+            .transpose()
+            .map_err(error)?;
 
-    fn lookup(&self, directory: &Vnode, name: &[u8]) -> Result<Vnode> {
-        self.require_directory()?;
-        let filesystem = self.filesystem()?;
-        let mut found = None;
-        filesystem.visit_directory(&self.inode, 0, |candidate, number, _, _| {
-            if candidate == name {
-                found = Some(number);
+        if let Some(size) = attr.size {
+            if vnode.kind() != VnodeKind::Regular {
+                return Err(Error::InvalidArgument);
             }
-            Ok(found.is_none())
-        })?;
-        filesystem.vnode(found.ok_or(Error::NotFound)?, directory)
-    }
+            self.clear_set_id(&mut core, info)?;
+            let result = core.truncate_inode(self.number, size).map_err(error);
+            let length = if result.is_ok() {
+                size
+            } else {
+                core.inode(self.number)
+                    .map_or(info.size, |inode| inode.size)
+            };
 
-    fn parent(&self, directory: &Vnode) -> Result<Vnode> {
-        self.require_directory()?;
-        if self.inode.number == ROOT_INODE {
-            Ok(directory.clone())
-        } else {
-            self.parent.clone().ok_or(Error::Io)
+            self.mapping
+                .refresh(size.min(info.size), size.max(info.size), length);
+            result?;
         }
+
+        if owner.is_some()
+            || permissions.is_some()
+            || attr.accessed_ns.is_some()
+            || attr.modified_ns.is_some()
+        {
+            core.update_inode_metadata(
+                self.number,
+                InodeMetadataUpdate {
+                    owner,
+                    permissions,
+                    atime: attr.accessed_ns.map(timestamp),
+                    mtime: attr.modified_ns.map(timestamp),
+                    ..Default::default()
+                },
+            )
+            .map_err(error)?;
+        }
+        Ok(())
     }
 
+    /// Resolves a byte name below the current inode.
+    fn lookup(&self, _directory: &Vnode, name: &[u8]) -> Result<Vnode> {
+        let filesystem = self.filesystem()?;
+        let name = FileName::new(name).map_err(error)?;
+        let info = filesystem
+            .core
+            .lock()
+            .lookup_child(self.number, name)
+            .map_err(error)?
+            .ok_or(Error::NotFound)?;
+        filesystem.node(info)
+    }
+
+    /// Resolves the current parent, including after a cross-directory rename.
+    fn parent(&self, directory: &Vnode) -> Result<Vnode> {
+        self.lookup(directory, b"..")
+    }
+
+    /// Creates a regular file, directory, or symbolic link.
     fn create(
         &self,
         _directory: &Vnode,
-        _name: &[u8],
-        _kind: CreateKind,
-        _permissions: Permissions,
+        name: &[u8],
+        kind: CreateKind,
+        permissions: Permissions,
     ) -> Result<Vnode> {
-        Err(Error::ReadOnly)
+        let filesystem = self.writable_filesystem()?;
+        let name = FileName::new(name).map_err(error)?;
+        let owner = MutationContext::new(permissions.uid, permissions.gid, 0, 0);
+        let mode = FilePermissions::new(permissions.mode).map_err(error)?;
+        let mut core = filesystem.core.lock();
+        let info = match kind {
+            CreateKind::Regular => core.create_regular_file(owner, self.number, name, mode),
+            CreateKind::Directory => core.create_directory(owner, self.number, name, mode),
+            CreateKind::Symlink(target) => core.create_symlink(owner, self.number, name, &target),
+            CreateKind::Socket | CreateKind::Fifo => return Err(Error::Unsupported),
+        }
+        .map_err(error)?;
+        drop(core);
+        filesystem.node(info)
     }
 
-    fn unlink(&self, _directory: &Vnode, _name: &[u8], _remove_directory: bool) -> Result<()> {
-        Err(Error::ReadOnly)
+    /// Adds a name for an allocated non-directory inode.
+    fn link(&self, directory: &Vnode, name: &[u8], target: &Vnode) -> Result<()> {
+        if directory.key().filesystem != target.key().filesystem {
+            return Err(Error::CrossDevice);
+        }
+        let target = target.operations_as::<Self>().ok_or(Error::CrossDevice)?;
+        let name = FileName::new(name).map_err(error)?;
+        self.writable_filesystem()?
+            .core
+            .lock()
+            .hard_link(target.number, self.number, name)
+            .map_err(error)?;
+        Ok(())
     }
 
+    /// Unlinks a name and delays orphan cleanup until its live vnode goes away.
+    fn unlink(&self, directory: &Vnode, name: &[u8], remove_directory: bool) -> Result<()> {
+        let filesystem = self.writable_filesystem()?;
+        let target = self.lookup(directory, name)?;
+        let name = FileName::new(name).map_err(error)?;
+        let mut core = filesystem.core.lock();
+        let outcome = if remove_directory {
+            core.remove_empty_directory(self.number, name)
+        } else {
+            core.unlink(self.number, name)
+        }
+        .map_err(error)?;
+
+        Self::mark_orphan(&target, outcome);
+        Ok(())
+    }
+
+    /// Renames a directory entry and preserves an open destination if replaced.
     fn rename(
         &self,
-        _source: &Vnode,
-        _source_name: &[u8],
-        _target: &Vnode,
-        _target_name: &[u8],
+        source: &Vnode,
+        source_name: &[u8],
+        destination: &Vnode,
+        name: &[u8],
     ) -> Result<()> {
-        Err(Error::ReadOnly)
+        if source.key().filesystem != destination.key().filesystem {
+            return Err(Error::CrossDevice);
+        }
+        let filesystem = self.writable_filesystem()?;
+
+        let directory = destination
+            .operations_as::<Self>()
+            .ok_or(Error::CrossDevice)?;
+        let target = match directory.lookup(destination, name) {
+            Ok(target) => Some(target),
+            Err(Error::NotFound) => None,
+            Err(failure) => return Err(failure),
+        };
+        let source_name = FileName::new(source_name).map_err(error)?;
+        let name = FileName::new(name).map_err(error)?;
+        let mut core = filesystem.core.lock();
+        let outcome = core
+            .rename(
+                self.number,
+                source_name,
+                directory.number,
+                name,
+                RenameOptions::default(),
+            )
+            .map_err(error)?;
+
+        if let Some(replaced) = outcome.replaced {
+            let target = target.as_ref().ok_or(Error::Io)?;
+            Self::mark_orphan(target, replaced);
+        }
+
+        Ok(())
     }
 
-    fn write_at(&self, _vnode: &Vnode, _offset: u64, _source: &IoSource<'_>) -> Result<usize> {
-        Err(Error::ReadOnly)
-    }
-
-    fn truncate(&self, _vnode: &Vnode, _size: u64) -> Result<()> {
-        Err(Error::ReadOnly)
-    }
-
-    fn memory_object(&self, _vnode: &Vnode) -> Result<Arc<VmObject>> {
-        if self.inode.kind != VnodeKind::Regular {
-            return Err(if self.inode.kind == VnodeKind::Directory {
+    /// Copies regular file bytes through the coherent core cache.
+    fn read_at(&self, vnode: &Vnode, offset: u64, sink: &mut IoSink<'_>) -> Result<usize> {
+        if vnode.kind() != VnodeKind::Regular {
+            return Err(if vnode.kind() == VnodeKind::Directory {
                 Error::IsDirectory
             } else {
                 Error::Unsupported
             });
         }
         let filesystem = self.filesystem()?;
-        filesystem.objects.get_or_create(self.inode.number, || {
-            let bs = u64::from(filesystem.geometry.block_size);
-            let mut extents = Vec::new();
-            extents
-                .try_reserve_exact(self.inode.extents.len())
-                .map_err(|_| Error::OutOfMemory)?;
-            for extent in &self.inode.extents {
-                if extent.initialized {
-                    extents.push(super::io::FileExtent {
-                        logical: u64::from(extent.logical) * bs,
-                        physical: extent.physical * bs,
-                        length: u64::from(extent.length) * bs,
-                    });
-                }
-            }
-            super::io::ExtentPager::object(filesystem.device(), self.inode.size, extents)
+        let _reader = self.mapping.transfer.read();
+        staged_read(sink, |done, bytes| {
+            let position = offset.checked_add(done as u64).ok_or(Error::FileTooLarge)?;
+            filesystem
+                .core
+                .lock()
+                .read_inode(self.number, position, bytes)
+                .map_err(error)
         })
     }
 
-    fn readlink(&self, _vnode: &Vnode) -> Result<Box<[u8]>> {
-        if self.inode.kind != VnodeKind::Symlink {
-            return Err(Error::InvalidArgument);
+    /// Retains the inode and mount for private and shared read-only mappings.
+    fn mapping_object(
+        &self,
+        vnode: &Vnode,
+        _context: usize,
+        offset: u64,
+        length: u64,
+    ) -> Result<(Arc<VmObject>, u64)> {
+        if vnode.kind() != VnodeKind::Regular {
+            return Err(Error::Unsupported);
         }
-        if let Some(target) = &self.inode.inline_symlink {
-            return Ok(target.clone());
-        }
-        let size = usize::try_from(self.inode.size).map_err(|_| Error::FileTooLarge)?;
-        let mut target = zeroed(size)?;
-        let read =
-            self.filesystem()?
-                .read_data(&self.inode, 0, &mut IoSink::kernel(&mut target))?;
-        if read != size || target.contains(&0) {
-            return Err(Error::Io);
-        }
-        Ok(target.into_boxed_slice())
+
+        let filesystem = self.filesystem()?;
+        let mut core = filesystem.core.lock();
+        let size = core.inode(self.number).map_err(error)?.size;
+        let number = self.number;
+
+        self.mapping.mapping(
+            size,
+            offset,
+            length,
+            MappedPager {
+                vnode: vnode.clone(),
+                filesystem: filesystem.clone(),
+                read: move |_: &Vnode, filesystem: &Ext4, position, bytes: &mut [u8]| {
+                    filesystem
+                        .core
+                        .lock()
+                        .read_inode(number, position, bytes)
+                        .map_err(error)
+                },
+            },
+        )
     }
 
-    fn readdir(
-        &self,
-        directory: &Vnode,
-        cursor: u64,
-        maximum: usize,
-    ) -> Result<(Vec<DirEntry>, u64)> {
-        self.require_directory()?;
-        let mut result = Vec::new();
-        if maximum == 0 {
-            return Ok((result, cursor));
+    /// Writes regular file data at the supplied offset.
+    fn write_at(&self, _vnode: &Vnode, offset: u64, source: &IoSource<'_>) -> Result<usize> {
+        self.write(Some(offset), source).map(|(written, _)| written)
+    }
+
+    /// Writes at the current end while excluding concurrent writes and truncations.
+    fn append(&self, _vnode: &Vnode, source: &IoSource<'_>) -> Result<(usize, u64)> {
+        self.write(None, source)
+    }
+
+    /// Sets a regular file's logical length.
+    fn truncate(&self, vnode: &Vnode, size: u64) -> Result<()> {
+        self.setattr(
+            vnode,
+            SetAttr {
+                size: Some(size),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Snapshots both metadata and bytes under one lock for executable loading.
+    fn read_executable(&self, vnode: &Vnode) -> Result<(VnodeAttr, Vec<u8>)> {
+        let filesystem = self.filesystem()?;
+        let mut core = filesystem.core.lock();
+        let info = core.inode(self.number).map_err(error)?;
+        let mut bytes = zeroed(usize::try_from(info.size).map_err(|_| Error::FileTooLarge)?)?;
+        if core.read_inode(self.number, 0, &mut bytes).map_err(error)? != bytes.len() {
+            return Err(Error::Io);
         }
-        let mut next = cursor;
-        if next == 0 {
-            result.push(DirEntry {
-                name: Arc::from(&b"."[..]),
-                key: directory.key(),
-                kind: VnodeKind::Directory,
-                offset: 1,
-            });
-            next = 1;
-        }
-        if next == 1 && result.len() < maximum {
-            let parent = self.parent(directory)?;
-            result.push(DirEntry {
-                name: Arc::from(&b".."[..]),
-                key: parent.key(),
-                kind: VnodeKind::Directory,
-                offset: DIRECTORY_CURSOR_BASE,
-            });
-            next = DIRECTORY_CURSOR_BASE;
+
+        Ok((self.attributes(vnode.key(), vnode.kind(), info), bytes))
+    }
+
+    /// Returns the stored byte target of a symbolic link.
+    fn readlink(&self, vnode: &Vnode) -> Result<Box<[u8]>> {
+        if vnode.kind() != VnodeKind::Symlink {
+            return Err(Error::InvalidArgument);
         }
         let filesystem = self.filesystem()?;
-        if result.len() == maximum {
-            return Ok((result, next));
+        let mut core = filesystem.core.lock();
+        let info = core.inode(self.number).map_err(error)?;
+        if info.size > super::path::MAX_PATH_LEN as u64 {
+            return Err(Error::NameTooLong);
         }
-        let start = next.saturating_sub(DIRECTORY_CURSOR_BASE);
-        filesystem.visit_directory(&self.inode, start, |name, number, kind, offset| {
-            // Typed ext4 entries already provide identity and type. Listing
-            // them need not read an inode or activate a vnode for each name.
-            let kind = match kind {
-                Some(kind) => kind,
-                None => filesystem.read_inode(number)?.kind,
+
+        let mut bytes = zeroed(info.size as usize)?;
+        if core.read_inode(self.number, 0, &mut bytes).map_err(error)? != bytes.len() {
+            return Err(Error::Io);
+        }
+        Ok(bytes.into_boxed_slice())
+    }
+
+    /// Enumerates the inode's directory with linear or indexed cookies.
+    fn readdir(
+        &self,
+        _directory: &Vnode,
+        cookie: u64,
+        maximum: usize,
+    ) -> Result<(Vec<DirEntry>, u64)> {
+        let filesystem = self.filesystem()?;
+        let mut core = filesystem.core.lock();
+        let mut cookies = self.cookies.lock();
+        let cursor = cookies.decode(cookie)?;
+        let entries = core
+            .read_directory(self.number, cursor, maximum)
+            .map_err(error)?;
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(entries.len())
+            .map_err(|_| Error::OutOfMemory)?;
+        let mut next = cookie;
+
+        for entry in entries {
+            let kind = match entry.file_type {
+                DirectoryEntryType::Unknown => {
+                    vnode_kind(core.inode(entry.inode).map_err(error)?.file_type())?
+                }
+                kind => vnode_kind(kind)?,
             };
-            result.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
-            next = offset.checked_add(DIRECTORY_CURSOR_BASE).ok_or(Error::Io)?;
-            result.push(DirEntry {
-                name: Arc::from(name),
-                key: VnodeKey {
-                    filesystem: filesystem.id,
-                    node: NodeId::new(number),
-                },
+            next = cookies.encode(entry.next_cursor)?;
+            output.push(DirEntry {
+                name: entry.name.into(),
+                key: filesystem.key(entry.inode),
                 kind,
                 offset: next,
             });
-            Ok(result.len() < maximum)
-        })?;
-        Ok((result, next))
+        }
+        Ok((output, next))
     }
 
+    /// Commits this inode's pending writes through the volume journal.
     fn fsync(&self, _vnode: &Vnode) -> Result<()> {
         self.filesystem()?.sync()
     }
 }
 
-fn parse_superblock(bytes: &[u8; SUPER_SIZE], device_bytes: u64) -> Result<Geometry> {
-    if le16(bytes, 56)? != SUPER_MAGIC {
-        return Err(Error::InvalidArgument);
-    }
-    let log_block_size = le32(bytes, 24)?;
-    if log_block_size > 2 || le32(bytes, 28)? != log_block_size {
-        return Err(Error::Unsupported);
-    }
-    let block_size = 1024u32
-        .checked_shl(log_block_size)
-        .ok_or(Error::InvalidArgument)?;
-    let incompat = le32(bytes, 96)?;
-    let ro_compat = le32(bytes, 100)?;
-    let compat = le32(bytes, 92)?;
-    if incompat & !SUPPORTED_INCOMPAT != 0
-        || incompat & INCOMPAT_EXTENTS == 0
-        || incompat & INCOMPAT_FILETYPE == 0
-        || incompat & INCOMPAT_RECOVER != 0
-        || ro_compat & !SUPPORTED_RO_COMPAT != 0
-        || compat & COMPAT_DIRECTORY_INDEX != 0
-    {
-        return Err(Error::Unsupported);
-    }
-    let has_64bit = incompat & INCOMPAT_64BIT != 0;
-    let block_count = u64::from(le32(bytes, 4)?)
-        | if has_64bit {
-            u64::from(le32(bytes, 336)?) << 32
-        } else {
-            0
-        };
-    let free_blocks = u64::from(le32(bytes, 12)?)
-        | if has_64bit {
-            u64::from(le32(bytes, 344)?) << 32
-        } else {
-            0
-        };
-    let inode_count = u64::from(le32(bytes, 0)?);
-    let free_inodes = u64::from(le32(bytes, 16)?);
-    let first_data_block = u64::from(le32(bytes, 20)?);
-    let blocks_per_group = le32(bytes, 32)?;
-    let inodes_per_group = le32(bytes, 40)?;
-    let inode_size = le16(bytes, 88)?;
-    if block_count <= first_data_block
-        || block_count.checked_mul(u64::from(block_size)).is_none()
-        || block_count * u64::from(block_size) > device_bytes
-        || free_blocks > block_count
-        || inode_count < ROOT_INODE
-        || free_inodes > inode_count
-        || blocks_per_group == 0
-        || inodes_per_group == 0
-        || inode_size < 128
-        || u32::from(inode_size) > block_size
-        || !inode_size.is_multiple_of(4)
-    {
-        return Err(Error::InvalidArgument);
-    }
-    let groups = block_count
-        .saturating_sub(first_data_block)
-        .div_ceil(u64::from(blocks_per_group));
-    let group_count = usize::try_from(groups).map_err(|_| Error::FileTooLarge)?;
-    Ok(Geometry {
-        block_size,
-        block_count,
-        free_blocks,
-        inode_count,
-        free_inodes,
-        inodes_per_group,
-        inode_size,
-        group_count,
-        inode_tables: Vec::new(),
+/// Converts nanoseconds since the epoch to an ext4 timestamp.
+fn timestamp(ns: i64) -> Ext4Timestamp {
+    Ext4Timestamp::new(
+        ns.div_euclid(1_000_000_000),
+        ns.rem_euclid(1_000_000_000) as u32,
+    )
+}
+
+/// Maps the native directory entry kinds into VFS kinds.
+fn vnode_kind(kind: DirectoryEntryType) -> Result<VnodeKind> {
+    Ok(match kind {
+        DirectoryEntryType::RegularFile => VnodeKind::Regular,
+        DirectoryEntryType::Directory => VnodeKind::Directory,
+        DirectoryEntryType::CharacterDevice => VnodeKind::CharacterDevice,
+        DirectoryEntryType::BlockDevice => VnodeKind::BlockDevice,
+        DirectoryEntryType::Fifo => VnodeKind::Fifo,
+        DirectoryEntryType::Socket => VnodeKind::Socket,
+        DirectoryEntryType::Symlink => VnodeKind::Symlink,
+        DirectoryEntryType::Unknown => return Err(Error::Io),
     })
 }
 
-fn read_inode_tables(
-    device: &BlockDevice,
-    superblock: &[u8; SUPER_SIZE],
-    geometry: &Geometry,
-) -> Result<Vec<u64>> {
-    let has_64bit = le32(superblock, 96)? & INCOMPAT_64BIT != 0;
-    let descriptor_size = if has_64bit {
-        usize::from(le16(superblock, 254)?).max(64)
-    } else {
-        32
-    };
-    if descriptor_size > geometry.block_size as usize || !descriptor_size.is_multiple_of(4) {
-        return Err(Error::InvalidArgument);
-    }
-    let table_block = if geometry.block_size == 1024 {
-        2u64
-    } else {
-        1u64
-    };
-    let table_offset = table_block * u64::from(geometry.block_size);
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(geometry.group_count)
-        .map_err(|_| Error::OutOfMemory)?;
-    for group in 0..geometry.group_count {
-        let mut descriptor = [0u8; 64];
-        let read_length = descriptor_size.min(descriptor.len());
-        read_exact(
-            device,
-            table_offset
-                .checked_add((group * descriptor_size) as u64)
-                .ok_or(Error::Io)?,
-            &mut descriptor[..read_length],
-        )?;
-        let table = u64::from(le32(&descriptor, 8)?)
-            | if has_64bit {
-                u64::from(le32(&descriptor, 40)?) << 32
-            } else {
-                0
-            };
-        let table_bytes = u64::from(geometry.inodes_per_group)
-            .checked_mul(u64::from(geometry.inode_size))
-            .ok_or(Error::Io)?;
-        let table_blocks = table_bytes.div_ceil(u64::from(geometry.block_size));
-        if table == 0
-            || table
-                .checked_add(table_blocks)
-                .is_none_or(|end| end > geometry.block_count)
-        {
-            return Err(Error::InvalidArgument);
+/// Preserves filesystem failures when crossing the ext4 core boundary.
+fn error(failure: Ext4Error) -> Error {
+    match failure.kind() {
+        Ext4ErrorKind::NotFound => Error::NotFound,
+        Ext4ErrorKind::AlreadyExists => Error::AlreadyExists,
+        Ext4ErrorKind::NotDirectory => Error::NotDirectory,
+        Ext4ErrorKind::IsDirectory => Error::IsDirectory,
+        Ext4ErrorKind::NotEmpty => Error::NotEmpty,
+        Ext4ErrorKind::Busy => Error::Busy,
+        Ext4ErrorKind::ReadOnly => Error::ReadOnly,
+        Ext4ErrorKind::NoSpace | Ext4ErrorKind::QuotaExceeded | Ext4ErrorKind::TooManyLinks => {
+            Error::NoSpace
         }
-        output.push(table);
+        Ext4ErrorKind::NoMemory => Error::OutOfMemory,
+        Ext4ErrorKind::PermissionDenied => Error::PermissionDenied,
+        Ext4ErrorKind::InvalidMagic
+        | Ext4ErrorKind::BadSuperblock
+        | Ext4ErrorKind::InvalidInput => Error::InvalidArgument,
+        Ext4ErrorKind::FileTooLarge | Ext4ErrorKind::Overflow => Error::FileTooLarge,
+        Ext4ErrorKind::Unsupported
+        | Ext4ErrorKind::UnsupportedFeature
+        | Ext4ErrorKind::UnsupportedCapability => Error::Unsupported,
+        _ => Error::Io,
     }
-    Ok(output)
-}
-
-fn validate_extents(extents: &[Extent], block_count: u64) -> Result<()> {
-    let mut logical_end = 0u32;
-    for (index, extent) in extents.iter().enumerate() {
-        if extent.length == 0
-            || (index != 0 && extent.logical < logical_end)
-            || extent
-                .physical
-                .checked_add(u64::from(extent.length))
-                .is_none_or(|end| end > block_count)
-        {
-            return Err(Error::Io);
-        }
-        logical_end = extent.logical.checked_add(extent.length).ok_or(Error::Io)?;
-    }
-    Ok(())
-}
-
-fn mode_kind(mode: u16) -> Result<VnodeKind> {
-    match mode & MODE_TYPE {
-        MODE_REGULAR => Ok(VnodeKind::Regular),
-        MODE_DIRECTORY => Ok(VnodeKind::Directory),
-        MODE_SYMLINK => Ok(VnodeKind::Symlink),
-        MODE_CHARACTER => Ok(VnodeKind::CharacterDevice),
-        MODE_BLOCK => Ok(VnodeKind::BlockDevice),
-        MODE_FIFO => Ok(VnodeKind::Fifo),
-        MODE_SOCKET => Ok(VnodeKind::Socket),
-        _ => Err(Error::Unsupported),
-    }
-}
-
-fn seconds_ns(seconds: u32) -> i64 {
-    i64::from(seconds).saturating_mul(1_000_000_000)
-}
-
-fn read_exact(device: &BlockDevice, offset: u64, bytes: &mut [u8]) -> Result<()> {
-    if device.read_bytes(offset, bytes).map_err(Error::from)? == bytes.len() {
-        Ok(())
-    } else {
-        Err(Error::Io)
-    }
-}
-
-fn le16(bytes: &[u8], offset: usize) -> Result<u16> {
-    let value: [u8; 2] = bytes
-        .get(offset..offset + 2)
-        .ok_or(Error::Io)?
-        .try_into()
-        .map_err(|_| Error::Io)?;
-    Ok(u16::from_le_bytes(value))
-}
-
-fn le32(bytes: &[u8], offset: usize) -> Result<u32> {
-    let value: [u8; 4] = bytes
-        .get(offset..offset + 4)
-        .ok_or(Error::Io)?
-        .try_into()
-        .map_err(|_| Error::Io)?;
-    Ok(u32::from_le_bytes(value))
-}
-
-fn zeroed(length: usize) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(length)
-        .map_err(|_| Error::OutOfMemory)?;
-    bytes.resize(length, 0);
-    Ok(bytes)
 }

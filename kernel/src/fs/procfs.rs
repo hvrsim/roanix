@@ -18,6 +18,7 @@ use core::{
 
 use super::{
     Error, OpenFlags, PollEvents, Result,
+    io::read_snapshot,
     vnode::{
         CreateKind, DirEntry, FileSystem, FilesystemId, NodeId, Permissions, SetAttr, StatFs,
         Vnode, VnodeAttr, VnodeCache, VnodeKey, VnodeKind, VnodeOps,
@@ -41,6 +42,7 @@ pub struct Procfs {
     readers: Mutex<BTreeMap<usize, Arc<[u8]>>>,
 }
 
+/// Selects a synthetic entry and the process or descriptor it describes.
 #[derive(Clone, Copy)]
 enum Node {
     Root,
@@ -62,12 +64,14 @@ enum Node {
     DescriptorInfo(usize, i32),
 }
 
+/// Identifies one vnode in a procfs view of the live process registry.
 struct ProcNode {
     filesystem: Weak<Procfs>,
     node: Node,
 }
 
 impl Node {
+    /// Encodes a synthetic entry into a stable inode number for its process.
     fn identity(self) -> Result<u64> {
         let (pid, tag) = match self {
             Self::Root => (0, 1),
@@ -88,10 +92,15 @@ impl Node {
             Self::FdLink(pid, fd) => (pid, 0x10000 + fd as u64),
             Self::DescriptorInfo(pid, fd) => (pid, 0x20000 + fd as u64),
         };
+
+        // The descriptor table is bounded by proc::MAX_FILES (1024), so
+        // the two descriptor tag ranges remain disjoint within each PID.
         let pid = u32::try_from(pid).map_err(|_| Error::NoSpace)?;
+
         Ok((u64::from(pid) << 32) | tag)
     }
 
+    /// Classifies directories, generated regular files, and symbolic links.
     fn kind(self) -> VnodeKind {
         match self {
             Self::Root | Self::Process(_) | Self::Fds(_) | Self::FdInfo(_) => VnodeKind::Directory,
@@ -102,6 +111,16 @@ impl Node {
         }
     }
 
+    /// Returns the logical parent for nodes which are directories.
+    fn parent(self) -> Result<Self> {
+        match self {
+            Self::Root | Self::Process(_) => Ok(Self::Root),
+            Self::Fds(pid) | Self::FdInfo(pid) => Ok(Self::Process(pid)),
+            _ => Err(Error::NotDirectory),
+        }
+    }
+
+    /// Returns the process number for a process-specific entry.
     fn process(self) -> Option<usize> {
         match self {
             Self::Process(pid)
@@ -121,7 +140,7 @@ impl Node {
 }
 
 impl Procfs {
-    /// Creates a view of the current process registry; it does not own processes.
+    /// Creates a non-owning view of the current process registry.
     pub fn new() -> Result<Arc<Self>> {
         let filesystem = Arc::new(Self {
             id: FilesystemId::allocate(),
@@ -132,9 +151,11 @@ impl Procfs {
         });
         let root = filesystem.node(Node::Root)?;
         filesystem.root.call_once(|| root);
+
         Ok(filesystem)
     }
 
+    /// Builds or retrieves the vnode for a synthetic procfs entry.
     fn node(self: &Arc<Self>, node: Node) -> Result<Vnode> {
         let id = node.identity()?;
         self.nodes.get_or_create(id, || {
@@ -154,18 +175,27 @@ impl Procfs {
 }
 
 impl FileSystem for Procfs {
+    /// Returns the filesystem identity used in vnode keys.
     fn id(&self) -> FilesystemId {
         self.id
     }
+
+    /// Returns the filesystem type reported in the mount table.
     fn name(&self) -> &str {
         "proc"
     }
+
+    /// Pins the root vnode created during filesystem initialization.
     fn root(&self) -> Vnode {
         self.root.get().cloned().expect("procfs: root initialized")
     }
+
+    /// Reports that this volume is mounted read-only.
     fn read_only(&self) -> bool {
         true
     }
+
+    /// Reports the procfs type and page-sized allocation unit.
     fn statfs(&self) -> StatFs {
         StatFs {
             filesystem_type: 0x9fa0,
@@ -176,10 +206,12 @@ impl FileSystem for Procfs {
 }
 
 impl ProcNode {
+    /// Pins the procfs instance during a vnode operation.
     fn filesystem(&self) -> Result<Arc<Procfs>> {
         self.filesystem.upgrade().ok_or(Error::Io)
     }
 
+    /// Checks access to sensitive process data while the target credentials are stable.
     fn inspect<T>(
         &self,
         process: &proc::Process,
@@ -208,28 +240,34 @@ impl ProcNode {
         operation()
     }
 
+    /// Checks that the process and any referenced executable or descriptor still exist.
     fn ensure_exists(&self) -> Result<()> {
         if let Some(pid) = self.node.process() {
             let process = proc::find(pid).ok_or(Error::NotFound)?;
             self.inspect(&process, || {
                 if let Node::FdLink(_, fd) | Node::DescriptorInfo(_, fd) = self.node {
-                    process.descriptor(fd).ok_or(Error::NotFound)?;
+                    process.with_descriptor(fd, |_| ()).ok_or(Error::NotFound)?;
                 }
-                if matches!(self.node, Node::Executable(_)) {
-                    process.executable().ok_or(Error::NotFound)?;
+
+                if matches!(self.node, Node::Executable(_)) && !process.has_executable() {
+                    return Err(Error::NotFound);
                 }
+
                 Ok(())
             })?;
         }
+
         Ok(())
     }
 
+    /// Builds a byte snapshot of the selected process or namespace information.
     fn contents(&self) -> Result<Arc<[u8]>> {
         self.ensure_exists()?;
         let bytes = match self.node {
             Node::Cmdline => {
                 let mut bytes = crate::sys::cmdline::get().to_vec();
                 bytes.push(b'\n');
+
                 Ok(bytes)
             }
             Node::ProcessCmdline(pid) => {
@@ -256,10 +294,13 @@ impl ProcNode {
                     g.real, g.effective, g.saved, g.effective,
                 );
                 use core::fmt::Write as _;
+
                 for gid in credentials.supplementary() {
                     let _ = write!(status, "{gid} ");
                 }
+
                 let _ = writeln!(status, "\nThreads:\t{}", process.thread_count());
+
                 Ok(status.into_bytes())
             }
             Node::DescriptorInfo(pid, fd) => {
@@ -275,6 +316,7 @@ impl ProcNode {
                     }
                 )
                 .into_bytes();
+
                 if let Descriptor::File(file) = descriptor {
                     bytes.extend_from_slice(
                         format!(
@@ -285,86 +327,118 @@ impl ProcNode {
                         .as_bytes(),
                     );
                 }
+
                 Ok(bytes)
             }
             _ => Err(Error::InvalidArgument),
         }?;
+
         Ok(bytes.into())
     }
 
-    fn children(&self) -> Result<Vec<(Vec<u8>, Node, u64)>> {
-        self.ensure_exists()?;
-        let mut entries = Vec::new();
+    /// Visits visible children after the cursor, stopping when the batch is full.
+    fn visit_children(
+        &self,
+        cursor: u64,
+        mut visit: impl FnMut(&[u8], Node, u64) -> Result<bool>,
+    ) -> Result<()> {
+        let fixed: &[(&[u8], Node)] = match self.node {
+            Node::Root => &[
+                (b"cmdline", Node::Cmdline),
+                (b"self", Node::SelfLink),
+                (b"mounts", Node::MountsLink),
+                (b"filesystems", Node::Filesystems),
+                (b"cgroups", Node::Cgroups),
+            ],
+            Node::Process(pid) => &[
+                (b"status", Node::Status(pid)),
+                (b"cgroup", Node::Cgroup(pid)),
+                (b"mountinfo", Node::MountInfo(pid)),
+                (b"mounts", Node::Mounts(pid)),
+                (b"fd", Node::Fds(pid)),
+                (b"fdinfo", Node::FdInfo(pid)),
+                (b"cmdline", Node::ProcessCmdline(pid)),
+            ],
+            Node::Fds(_) | Node::FdInfo(_) => &[],
+            _ => return Err(Error::NotDirectory),
+        };
+
+        for (index, &(name, node)) in fixed.iter().enumerate() {
+            let cookie = index as u64 + 3;
+
+            if cookie > cursor && !visit(name, node, cookie)? {
+                return Ok(());
+            }
+        }
+
         match self.node {
             Node::Root => {
-                for (name, node) in [
-                    (b"cmdline".as_slice(), Node::Cmdline),
-                    (b"self".as_slice(), Node::SelfLink),
-                    (b"mounts", Node::MountsLink),
-                    (b"filesystems", Node::Filesystems),
-                    (b"cgroups", Node::Cgroups),
-                ] {
-                    entries.push((name.to_vec(), node, entries.len() as u64 + 3));
-                }
                 for pid in proc::process_ids() {
-                    entries.push((
-                        format!("{pid}").into_bytes(),
-                        Node::Process(pid),
-                        pid as u64 + 32,
-                    ));
+                    let cookie = pid as u64 + 32;
+
+                    if cookie > cursor
+                        && !visit(format!("{pid}").as_bytes(), Node::Process(pid), cookie)?
+                    {
+                        break;
+                    }
                 }
             }
             Node::Process(pid) => {
-                for (name, node) in [
-                    (b"status".as_slice(), Node::Status(pid)),
-                    (b"cgroup", Node::Cgroup(pid)),
-                    (b"mountinfo", Node::MountInfo(pid)),
-                    (b"mounts", Node::Mounts(pid)),
-                    (b"fd", Node::Fds(pid)),
-                    (b"fdinfo", Node::FdInfo(pid)),
-                    (b"cmdline", Node::ProcessCmdline(pid)),
-                ] {
-                    entries.push((name.to_vec(), node, entries.len() as u64 + 3));
-                }
-                if proc::find(pid)
-                    .and_then(|process| process.executable())
-                    .is_some()
+                let cookie = fixed.len() as u64 + 3;
+
+                if cookie > cursor
+                    && proc::find(pid)
+                        .filter(|process| process.has_executable())
+                        .is_some()
                 {
-                    entries.push((
-                        b"exe".to_vec(),
-                        Node::Executable(pid),
-                        entries.len() as u64 + 3,
-                    ));
+                    visit(b"exe", Node::Executable(pid), cookie)?;
                 }
             }
             Node::Fds(pid) | Node::FdInfo(pid) => {
                 let process = proc::find(pid).ok_or(Error::NotFound)?;
+                let links = matches!(self.node, Node::Fds(_));
+
                 for fd in process.descriptor_numbers() {
-                    let node = if matches!(self.node, Node::Fds(_)) {
+                    let cookie = fd as u64 + 3;
+
+                    if cookie <= cursor {
+                        continue;
+                    }
+
+                    let node = if links {
                         Node::FdLink(pid, fd)
                     } else {
                         Node::DescriptorInfo(pid, fd)
                     };
-                    entries.push((format!("{fd}").into_bytes(), node, fd as u64 + 3));
+
+                    if !visit(format!("{fd}").as_bytes(), node, cookie)? {
+                        break;
+                    }
                 }
             }
-            _ => return Err(Error::NotDirectory),
+            _ => {}
         }
-        Ok(entries)
+
+        Ok(())
     }
 }
 
 impl VnodeOps for ProcNode {
+    /// Exposes the private node type for checked downcasts.
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    /// Bypasses caching for process and descriptor names that can change independently.
     fn cache_names(&self) -> bool {
         false
     }
 
+    /// Reports a synthetic entry's type and permissions after checking its lifetime.
     fn getattr(&self, vnode: &Vnode) -> Result<VnodeAttr> {
         self.ensure_exists()?;
         let kind = self.node.kind();
+
         Ok(VnodeAttr {
             uid: 0,
             gid: 0,
@@ -383,14 +457,17 @@ impl VnodeOps for ProcNode {
         })
     }
 
+    /// Snapshots a regular file or accepts a directory open without a reader context.
     fn open(&self, _vnode: &Vnode, flags: u32) -> Result<usize> {
         if OpenFlags::from_bits_retain(flags).contains(OpenFlags::WRITE) {
             return Err(Error::ReadOnly);
         }
-        self.ensure_exists()?;
+
         if self.node.kind() == VnodeKind::Directory {
+            self.ensure_exists()?;
             return Ok(0);
         }
+
         let contents = self.contents()?;
         let filesystem = self.filesystem()?;
         let id = filesystem
@@ -398,9 +475,11 @@ impl VnodeOps for ProcNode {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| Error::NoSpace)?;
         filesystem.readers.lock().insert(id, contents);
+
         Ok(id)
     }
 
+    /// Discards a regular file's per-open snapshot.
     fn close(&self, _vnode: &Vnode, context: usize, _flags: u32) {
         if context != 0
             && let Ok(filesystem) = self.filesystem()
@@ -409,6 +488,7 @@ impl VnodeOps for ProcNode {
         }
     }
 
+    /// Registers namespace change events for open mount-table snapshots.
     fn poll_events<'a>(
         &'a self,
         _vnode: &Vnode,
@@ -419,6 +499,7 @@ impl VnodeOps for ProcNode {
         if !matches!(self.node, Node::MountInfo(_) | Node::Mounts(_)) {
             return false;
         }
+
         // These snapshot files stay readable. Namespace notifications supply
         // fresh readiness epochs for libmount's edge-triggered monitor.
         if events.intersects(PollEvents::IN | PollEvents::RDNORM) {
@@ -427,6 +508,7 @@ impl VnodeOps for ProcNode {
         true
     }
 
+    /// Resolves a process, descriptor, or synthetic name within this directory.
     fn lookup(&self, _directory: &Vnode, name: &[u8]) -> Result<Vnode> {
         self.ensure_exists()?;
         let node = match self.node {
@@ -446,7 +528,7 @@ impl VnodeOps for ProcNode {
                 b"cmdline" => Node::ProcessCmdline(pid),
                 b"exe" => {
                     proc::find(pid)
-                        .and_then(|process| process.executable())
+                        .filter(|process| process.has_executable())
                         .ok_or(Error::NotFound)?;
                     Node::Executable(pid)
                 }
@@ -461,7 +543,7 @@ impl VnodeOps for ProcNode {
             Node::Fds(pid) | Node::FdInfo(pid) => {
                 let fd = i32::try_from(decimal(name)?).map_err(|_| Error::NotFound)?;
                 proc::find(pid)
-                    .and_then(|process| process.descriptor(fd))
+                    .and_then(|process| process.with_descriptor(fd, |_| ()))
                     .ok_or(Error::NotFound)?;
                 if matches!(self.node, Node::Fds(_)) {
                     Node::FdLink(pid, fd)
@@ -471,79 +553,62 @@ impl VnodeOps for ProcNode {
             }
             _ => return Err(Error::NotDirectory),
         };
+
         self.filesystem()?.node(node)
     }
 
+    /// Resolves the logical parent of a live procfs directory.
     fn parent(&self, _directory: &Vnode) -> Result<Vnode> {
         self.ensure_exists()?;
-        let parent = match self.node {
-            Node::Root | Node::Process(_) => Node::Root,
-            Node::Fds(pid) | Node::FdInfo(pid) => Node::Process(pid),
-            _ => return Err(Error::NotDirectory),
-        };
-        self.filesystem()?.node(parent)
+        self.filesystem()?.node(self.node.parent()?)
     }
 
+    /// Builds dirent identities directly without constructing transient vnodes.
     fn readdir(
         &self,
-        directory: &Vnode,
+        _directory: &Vnode,
         cursor: u64,
         maximum: usize,
     ) -> Result<(Vec<DirEntry>, u64)> {
-        let filesystem = self.filesystem()?;
+        self.ensure_exists()?;
+        let filesystem = self.filesystem()?.id;
         let mut output = Vec::new();
         let mut next = cursor;
-        for (name, node, cookie) in [
-            (b".".as_slice(), self.node, 1),
-            (
-                b"..",
-                match self.node {
-                    Node::Root | Node::Process(_) => Node::Root,
-                    Node::Fds(pid) | Node::FdInfo(pid) => Node::Process(pid),
-                    _ => return Err(Error::NotDirectory),
-                },
-                2,
-            ),
-        ] {
-            if cookie <= cursor || output.len() == maximum {
-                continue;
-            }
-            let vnode = if cookie == 1 {
-                directory.clone()
-            } else {
-                filesystem.node(node)?
-            };
-            output.push(DirEntry {
-                name: Arc::from(name),
-                key: vnode.key(),
-                kind: VnodeKind::Directory,
-                offset: cookie,
-            });
-            next = cookie;
+
+        if maximum == 0 {
+            return Ok((output, next));
         }
-        for (name, node, cookie) in self.children()? {
-            if cookie <= cursor {
-                continue;
+
+        let mut append = |name: &[u8], node: Node, cookie| {
+            if cookie > cursor {
+                output.push(DirEntry {
+                    name: name.into(),
+                    key: VnodeKey {
+                        filesystem,
+                        node: NodeId::new(node.identity()?),
+                    },
+                    kind: node.kind(),
+                    offset: cookie,
+                });
+                next = cookie;
             }
-            if output.len() == maximum {
-                break;
-            }
-            let vnode = filesystem.node(node)?;
-            output.push(DirEntry {
-                name: name.into(),
-                key: vnode.key(),
-                kind: vnode.kind(),
-                offset: cookie,
-            });
-            next = cookie;
+
+            Ok(output.len() < maximum)
+        };
+
+        if append(b".", self.node, 1)? && append(b"..", self.node.parent()?, 2)? {
+            self.visit_children(cursor, append)?;
         }
+
         Ok((output, next))
     }
 
+    /// Reads a newly generated snapshot without an open descriptor.
     fn read_at(&self, _vnode: &Vnode, offset: u64, sink: &mut IoSink<'_>) -> Result<usize> {
-        copy_read(&self.contents()?, offset, sink)
+        read_snapshot(&self.contents()?, offset, sink)
     }
 
+    /// Reads the immutable snapshot associated with an open description.
     fn read_at_with_flags(
         &self,
         _vnode: &Vnode,
@@ -555,6 +620,7 @@ impl VnodeOps for ProcNode {
         if self.node.kind() == VnodeKind::Directory {
             return Err(Error::IsDirectory);
         }
+
         let filesystem = self.filesystem()?;
         let bytes = filesystem
             .readers
@@ -562,27 +628,35 @@ impl VnodeOps for ProcNode {
             .get(&context)
             .cloned()
             .ok_or(Error::BadFileDescriptor)?;
-        copy_read(&bytes, offset, sink)
+        read_snapshot(&bytes, offset, sink)
     }
 
-    fn file_link(&self, _vnode: &Vnode) -> Result<Option<super::FileRef>> {
-        if let Node::Executable(pid) = self.node {
-            let process = proc::find(pid).ok_or(Error::NotFound)?;
-            return self.inspect(&process, || {
-                process.executable().map(Some).ok_or(Error::NotFound)
-            });
+    /// Copies a retained anchor without risking an open-description drop
+    /// while the VFS holds the topology gate.
+    fn path_link(&self, _vnode: &Vnode) -> Result<Option<super::vfs::PathAnchor>> {
+        match self.node {
+            Node::Executable(pid) => {
+                let process = proc::find(pid).ok_or(Error::NotFound)?;
+                self.inspect(&process, || {
+                    process.executable_anchor().map(Some).ok_or(Error::NotFound)
+                })
+            }
+            Node::FdLink(pid, fd) => {
+                let process = proc::find(pid).ok_or(Error::NotFound)?;
+                self.inspect(&process, || {
+                    process
+                        .with_descriptor(fd, |descriptor| match descriptor {
+                            Descriptor::File(file) => Ok(Some(file.path_anchor())),
+                            _ => Err(Error::Unsupported),
+                        })
+                        .ok_or(Error::NotFound)?
+                })
+            }
+            _ => Ok(None),
         }
-        if let Node::FdLink(pid, fd) = self.node {
-            let process = proc::find(pid).ok_or(Error::NotFound)?;
-            return self.inspect(&process, || match process.descriptor(fd) {
-                Some(Descriptor::File(file)) => Ok(Some(file)),
-                Some(_) => Err(Error::Unsupported),
-                None => Err(Error::NotFound),
-            });
-        }
-        Ok(None)
     }
 
+    /// Renders a declarative target or the path retained by an open description.
     fn readlink(&self, vnode: &Vnode) -> Result<Box<[u8]>> {
         match self.node {
             Node::SelfLink => Ok(format!("{}", proc::current().ok_or(Error::NotFound)?.pid())
@@ -590,13 +664,15 @@ impl VnodeOps for ProcNode {
                 .into_boxed_slice()),
             Node::MountsLink => Ok(b"self/mounts".to_vec().into_boxed_slice()),
             Node::Executable(_) | Node::FdLink(..) => {
-                let file = self.file_link(vnode)?.ok_or(Error::NotFound)?;
-                Ok(super::vfs::proc_path(file.path_anchor())?.into_boxed_slice())
+                let anchor = self.path_link(vnode)?.ok_or(Error::NotFound)?;
+
+                Ok(super::vfs::proc_path(anchor)?.into_boxed_slice())
             }
             _ => Err(Error::InvalidArgument),
         }
     }
 
+    /// Rejects creation on the read-only procfs view.
     fn create(
         &self,
         _directory: &Vnode,
@@ -606,18 +682,28 @@ impl VnodeOps for ProcNode {
     ) -> Result<Vnode> {
         Err(Error::ReadOnly)
     }
+
+    /// Rejects permission and ownership changes to synthetic metadata.
     fn setattr(&self, _vnode: &Vnode, _attr: SetAttr) -> Result<()> {
         Err(Error::ReadOnly)
     }
+
+    /// Rejects writes to generated snapshots.
     fn write_at(&self, _vnode: &Vnode, _offset: u64, _source: &IoSource<'_>) -> Result<usize> {
         Err(Error::ReadOnly)
     }
+
+    /// Rejects removal from the read-only procfs view.
     fn unlink(&self, _directory: &Vnode, _name: &[u8], _directory_only: bool) -> Result<()> {
         Err(Error::ReadOnly)
     }
+
+    /// Rejects hard links in the read-only procfs view.
     fn link(&self, _directory: &Vnode, _name: &[u8], _target: &Vnode) -> Result<()> {
         Err(Error::ReadOnly)
     }
+
+    /// Rejects rename in the read-only procfs view.
     fn rename(
         &self,
         _source_directory: &Vnode,
@@ -629,16 +715,7 @@ impl VnodeOps for ProcNode {
     }
 }
 
-fn copy_read(bytes: &[u8], offset: u64, sink: &mut IoSink<'_>) -> Result<usize> {
-    let offset = usize::try_from(offset)
-        .map_err(|_| Error::InvalidArgument)?
-        .min(bytes.len());
-    let count = sink.len().min(bytes.len() - offset);
-    sink.store(0, &bytes[offset..offset + count])
-        .map_err(|_| Error::InvalidArgument)?;
-    Ok(count)
-}
-
+/// Parses a canonical process or descriptor number from a path component.
 fn decimal(bytes: &[u8]) -> Result<usize> {
     if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == b'0') {
         return Err(Error::NotFound);

@@ -14,7 +14,7 @@ package() {
     ln -s ../usr/lib/os-release "${dest_dir}/etc/os-release"
     install -Dm644 "${root_marker}" "${dest_dir}/dev/.roanix-keep"
     install -Dm644 "${root_marker}" "${dest_dir}/tmp/.roanix-keep"
-    # API filesystems must have mount points before the read-only root is used.
+    # API filesystems must have mount points before the system root is mounted.
     for directory in proc sys sys/fs/cgroup run; do
         install -Dm644 "${root_marker}" "${dest_dir}/${directory}/.roanix-keep"
     done

@@ -496,11 +496,15 @@ extern "C" fn rtrap(frame: &mut TrapFrame) -> *mut TrapFrame {
             _ => None,
         };
         if let Some(access) = access {
+            let address = crate::mem::VirtAddr::new(frame.stval);
             crate::arch::irqset(true);
-            let result =
-                crate::mem::handle_current_fault(crate::mem::VirtAddr::new(frame.stval), access);
+            let result = crate::mem::handle_current_fault(address, access);
+            let handled = match result {
+                Ok(()) => true,
+                Err(error) => crate::proc::signal::deliver_mapped_file_fault(frame, address, error),
+            };
             crate::arch::irqset(false);
-            if result.is_ok() {
+            if handled {
                 return frame;
             }
             fault_error = result.err();

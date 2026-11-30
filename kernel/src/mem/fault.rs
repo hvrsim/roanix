@@ -36,6 +36,7 @@ pub(super) struct PreparedFault {
     protection: VmProtection,
     replacement: bool,
     object_source: Option<PageRef>,
+    used_private_source: bool,
 }
 
 impl FaultSnapshot {
@@ -43,6 +44,16 @@ impl FaultSnapshot {
     /// neighbors, under their owner lock, while the caller holds the map.
     /// Ignore neighbor allocation failures so the center fault can proceed.
     pub(super) fn enter_neighbors(&self, pmap: &Pmap) {
+        // An overlay can contain private copies discarded by a file shrink.
+        // Only the center fault validates and replaces those slots.
+        if self.anonymous.is_some()
+            && self
+                .object
+                .as_ref()
+                .is_some_and(|object| object.kind() == super::ObjectKind::Vnode)
+        {
+            return;
+        }
         if let Some(amap) = self.anonymous.as_ref().and_then(Weak::upgrade) {
             amap.with_neighbors(
                 self.index - self.window.center as u64,
@@ -124,7 +135,11 @@ impl FaultSnapshot {
             .as_ref()
             .and_then(Weak::upgrade)
             .map(|amap| amap.owner().clone());
-        let (page, replacement) = if let Some(source) = &self.source {
+        let source = self
+            .source
+            .as_ref()
+            .filter(|source| !source.page.file_copy_discarded());
+        let (page, replacement) = if let Some(source) = source {
             if write && self.private && !source.exclusive() {
                 (
                     source.page.copy_to_in(
@@ -186,6 +201,7 @@ impl FaultSnapshot {
             protection,
             replacement,
             object_source,
+            used_private_source: source.is_some(),
         })
     }
 
@@ -198,8 +214,22 @@ impl FaultSnapshot {
     ) -> Result<bool> {
         let install = || {
             let enter = || pmap.enter(address, &prepared.pin, prepared.protection);
-            if let (Some(object), Some(source)) = (&self.object, &prepared.object_source) {
-                object.with_fault(self.object_index, source, enter)
+            if let Some(object) = &self.object {
+                let private_source = self
+                    .source
+                    .as_ref()
+                    .filter(|_| prepared.used_private_source)
+                    .map(|source| &source.page);
+                let new_private_page =
+                    (self.private && prepared.replacement).then(|| prepared.pin.page());
+
+                object.with_fault(
+                    self.object_index,
+                    prepared.object_source.as_ref(),
+                    private_source,
+                    new_private_page,
+                    enter,
+                )
             } else {
                 enter()
             }
@@ -208,7 +238,14 @@ impl FaultSnapshot {
             let Some(anonymous) = anonymous.upgrade() else {
                 return Ok(false);
             };
-            anonymous.commit(self.index, self.source.as_ref(), prepared.slot, install)?
+            let discard_slot = self.source.is_some() && !prepared.used_private_source;
+            anonymous.commit(
+                self.index,
+                self.source.as_ref(),
+                prepared.slot,
+                discard_slot,
+                install,
+            )?
         } else {
             install()?;
             true

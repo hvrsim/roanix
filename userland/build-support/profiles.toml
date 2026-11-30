@@ -1,4 +1,4 @@
 # Jinx and XBPS include the dependencies of these packages automatically.
-standard = ["libdrm", "kmscon", "dbus", "bash", "coreutils", "grep", "less", "python", "util-roanix", "systemd"]
-minimal = ["coreutils", "bash", "grep", "less", "systemd", "util-roanix"]
+standard = ["libdrm", "kmscon", "dbus", "bash", "coreutils", "grep", "less", "python", "util-roanix", "util-linux", "systemd"]
+minimal = ["coreutils", "bash", "grep", "less", "systemd", "util-roanix", "util-linux"]
 bootstrap = ["coreutils", "bash", "mlibc", "util-roanix"]

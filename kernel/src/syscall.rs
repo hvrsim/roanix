@@ -43,6 +43,7 @@ pub(crate) enum Errno {
     ReadOnly = 30,
     BrokenPipe = 32,
     Range = 34,
+    Deadlock = 35,
     NameTooLong = 36,
     NotImplemented = 38,
     NotEmpty = 39,
@@ -111,6 +112,7 @@ macro_rules! syscall_handler {
         }
     };
     (
+        $(#[$attribute:meta])*
         $name:ident(
             $frame:ident
             $(, $argument:ident : $argument_type:ty = $argument_index:literal)*
@@ -118,6 +120,7 @@ macro_rules! syscall_handler {
         )
         $body:block
     ) => {
+        $(#[$attribute])*
         #[unsafe(no_mangle)]
         pub(crate) extern "C" fn $name(
             $frame: &mut $crate::arch::cpu::TrapFrame,
@@ -265,6 +268,7 @@ pub(crate) fn map_memory_error(error: mem::Error) -> Errno {
     match error {
         mem::Error::OutOfMemory | mem::Error::LimitExceeded => Errno::OutOfMemory,
         mem::Error::InvalidAddress
+        | mem::Error::FileEof
         | mem::Error::NotMapped
         | mem::Error::Protection
         | mem::Error::AlreadyMapped => Errno::Fault,

@@ -31,12 +31,12 @@ use crate::{
     },
     fs::{
         Error as FsError, PollEvents, Result as FsResult,
-        devfs::{self, DevNodeId, DeviceNodeKind, DeviceNodeOps, PartitionInfo},
+        devfs::{self, BlockIdentity, DevNodeId, DeviceNodeKind, DeviceNodeOps, PartitionInfo},
     },
     mem::{IoSink, IoSource},
     sys::{
         event::Event,
-        sync::{Mutex, Once},
+        sync::{Mutex, Once, ReadGuard, RwLock},
     },
 };
 
@@ -74,16 +74,22 @@ pub struct BlockOps {
     pub discard: Option<unsafe extern "C" fn(*mut c_void, u64, u32) -> i32>,
 }
 
+const _: () = assert!(size_of::<BlockOps>() == BLOCK_OPS_SIZE);
+
 /// Hardware and synchronization shared by a disk and all its partitions.
 struct Disk {
     /// Module that owns the hardware callbacks and their context.
     owner: Arc<Module>,
     /// Validated callback table and geometry shared by all partitions.
     ops: BlockOps,
+    /// Optional hardware identity provided at registration.
+    identity: Option<Arc<BlockIdentity>>,
     /// Exclusion for overlapping writes, including read-modify-write boundaries.
     write_ranges: WriteRanges,
     /// Serializes new claims, partition registration, and disk removal.
     lifecycle: Mutex<()>,
+    /// Protects mounted ranges against conflicting claims and raw writes.
+    claims: RwLock<Vec<ClaimRange>>,
     /// Number of admitted operations, or the closed-admission sentinel.
     activity: AtomicUsize,
 }
@@ -304,6 +310,16 @@ impl BlockDevice {
         if blocks == 0 {
             return Ok(());
         }
+        let _admission = self.raw_write_admission(lba..lba + u64::from(blocks))?;
+        self.write_claimed_blocks(lba, blocks, buffer)
+    }
+
+    /// Writes through an exclusive mount or an admitted raw operation.
+    fn write_claimed_blocks(&self, lba: u64, blocks: u32, buffer: &[u8]) -> Result<()> {
+        self.check_transfer(lba, blocks, buffer.len())?;
+        if blocks == 0 {
+            return Ok(());
+        }
 
         let first = self.disk_start + lba;
         let _range = self
@@ -342,6 +358,7 @@ impl BlockDevice {
         if blocks == 0 {
             return Ok(());
         }
+        let _admission = self.raw_write_admission(lba..lba + u64::from(blocks))?;
         let first = self.disk_start + lba;
         let _range = self
             .disk
@@ -478,6 +495,23 @@ impl BlockDevice {
             return Ok(0);
         }
 
+        let block_size = u64::from(self.logical_block_size());
+        let _admission = self.raw_write_admission(offset / block_size..end.div_ceil(block_size))?;
+        self.write_claimed_bytes(offset, buffer)
+    }
+
+    /// Performs a bounded byte write after the caller establishes admission.
+    fn write_claimed_bytes(&self, offset: u64, buffer: &[u8]) -> Result<usize> {
+        let end = offset
+            .checked_add(buffer.len() as u64)
+            .ok_or(Error::InvalidArgument)?;
+        if end > self.size_bytes() {
+            return Err(Error::NoSpace);
+        }
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+
         let bs = self.logical_block_size() as usize;
         let first = offset / bs as u64;
         let leading = offset as usize % bs;
@@ -517,20 +551,68 @@ impl BlockDevice {
         Ok(buffer.len())
     }
 
-    /// Acquires a consumer claim without racing a concurrent unregister.
+    /// Keeps a raw write admitted until its hardware transfer finishes.
+    fn raw_write_admission(&self, blocks: Range<u64>) -> Result<ReadGuard<'_, Vec<ClaimRange>>> {
+        let range = self.disk_start + blocks.start..self.disk_start + blocks.end;
+        let claims = self.disk.claims.read();
+
+        if claims.iter().any(|claim| overlaps(&claim.blocks, &range)) {
+            return Err(Error::Busy);
+        }
+
+        Ok(claims)
+    }
+
+    /// Acquires a shared read claim without racing device removal or a writable mount.
     pub fn claim(self: &Arc<Self>) -> Result<BlockClaim> {
+        self.claim_range(false)
+    }
+
+    /// Acquires exclusive access to this partition or whole-disk range.
+    pub(crate) fn claim_writable(self: &Arc<Self>) -> Result<BlockClaim> {
+        if !self.writable() {
+            return Err(Error::ReadOnly);
+        }
+
+        self.claim_range(true)
+    }
+
+    /// Publishes a range lease while disk and partition removal are excluded.
+    fn claim_range(self: &Arc<Self>, writable: bool) -> Result<BlockClaim> {
         let _pin = self.disk.pin()?;
         let _lifecycle = self.disk.lifecycle.lock();
         if self.header.state() != ObjState::Live {
             return Err(Error::NoDevice);
         }
 
+        let lease = ClaimRange {
+            blocks: self.disk_start..self.disk_start + self.block_count,
+            writable,
+        };
+        let mut claims = self.disk.claims.write();
+        if claims.iter().any(|claim| {
+            (claim.writable || lease.writable) && overlaps(&claim.blocks, &lease.blocks)
+        }) {
+            return Err(Error::Busy);
+        }
+
+        claims.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
         self.claims
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |claims| {
-                claims.checked_add(1)
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                count.checked_add(1)
             })
             .map_err(|_| Error::Busy)?;
-        Ok(BlockClaim(self.clone()))
+        claims.push(lease.clone());
+
+        Ok(BlockClaim {
+            device: self.clone(),
+            lease,
+        })
+    }
+
+    /// Reports whether flush requests reach the hardware.
+    pub(crate) fn supports_flush(&self) -> bool {
+        self.disk.ops.flush.is_some()
     }
 }
 
@@ -592,31 +674,69 @@ impl DeviceNodeOps for BlockDevice {
     }
 }
 
-/// A mount/consumer lease preventing removal of its block device.
-pub struct BlockClaim(
-    /// Block address space retained until the claim is released.
-    Arc<BlockDevice>,
-);
+/// Hardware range and access granted to a mounted filesystem or pager.
+#[derive(Clone, PartialEq, Eq)]
+struct ClaimRange {
+    blocks: Range<u64>,
+    writable: bool,
+}
+
+/// A range lease that also keeps the underlying device registered.
+pub struct BlockClaim {
+    device: Arc<BlockDevice>,
+    lease: ClaimRange,
+}
 
 impl BlockClaim {
     /// Borrows the address space protected by this claim.
     pub fn device(&self) -> &Arc<BlockDevice> {
-        &self.0
+        &self.device
+    }
+
+    /// Reports whether the claim permits writes to this range.
+    pub(crate) fn writable(&self) -> bool {
+        self.lease.writable
+    }
+
+    /// Issues an exact block transfer through a writable claim.
+    pub(crate) fn write_blocks(&self, lba: u64, blocks: u32, bytes: &[u8]) -> Result<()> {
+        if !self.writable() {
+            return Err(Error::ReadOnly);
+        }
+
+        self.device.write_claimed_blocks(lba, blocks, bytes)
+    }
+
+    /// Writes a byte range through a writable claim.
+    pub(crate) fn write_bytes(&self, offset: u64, bytes: &[u8]) -> Result<usize> {
+        if !self.writable() {
+            return Err(Error::ReadOnly);
+        }
+
+        self.device.write_claimed_bytes(offset, bytes)
     }
 }
 
 impl Drop for BlockClaim {
-    /// Releases the consumer claim so removal can proceed when the last claim ends.
+    /// Withdraws the range before dropping the device's last removal pin.
     fn drop(&mut self) {
-        self.0.claims.fetch_sub(1, Ordering::AcqRel);
+        let mut claims = self.device.disk.claims.write();
+        let index = claims
+            .iter()
+            .position(|claim| *claim == self.lease)
+            .expect("block claim must remain registered until release");
+        claims.swap_remove(index);
+        self.device.claims.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-/// Copies and validates a module's size-prefixed operation table.
+/// Copies a module's size-prefixed operation table and optional identity.
 ///
 /// # Safety
 /// `operations` must address its declared readable prefix.
-pub unsafe fn copy_ops(operations: *const BlockOps) -> Result<BlockOps> {
+pub unsafe fn copy_registration(
+    operations: *const BlockOps,
+) -> Result<(BlockOps, Option<BlockIdentity>)> {
     if operations.is_null() {
         return Err(Error::InvalidArgument);
     }
@@ -627,18 +747,38 @@ pub unsafe fn copy_ops(operations: *const BlockOps) -> Result<BlockOps> {
     }
     let mut copied = MaybeUninit::<BlockOps>::zeroed();
     // SAFETY: both records contain at least `BLOCK_OPS_SIZE` readable bytes.
-    unsafe {
+    let ops = unsafe {
         core::ptr::copy_nonoverlapping(
             operations.cast::<u8>(),
             copied.as_mut_ptr().cast::<u8>(),
-            size_of::<BlockOps>().min(declared),
+            BLOCK_OPS_SIZE,
         );
-        Ok(copied.assume_init())
-    }
+        copied.assume_init()
+    };
+    let identity = if declared >= BLOCK_OPS_SIZE + size_of::<BlockIdentity>() {
+        // SAFETY: the declared record contains the complete identity after
+        // the original operations prefix. Its fields accept all byte values.
+        Some(unsafe {
+            operations
+                .cast::<u8>()
+                .add(BLOCK_OPS_SIZE)
+                .cast::<BlockIdentity>()
+                .read_unaligned()
+        })
+    } else {
+        None
+    };
+
+    Ok((ops, identity))
 }
 
 /// Registers a module-backed disk before its initial partition scan.
-pub fn register_module(owner: Arc<Module>, name: &str, ops: BlockOps) -> Result<Arc<BlockDevice>> {
+pub fn register_module(
+    owner: Arc<Module>,
+    name: &str,
+    ops: BlockOps,
+    identity: Option<BlockIdentity>,
+) -> Result<Arc<BlockDevice>> {
     if ops.read.is_none()
         || ops.logical_block_size < 512
         || !ops.logical_block_size.is_power_of_two()
@@ -654,7 +794,9 @@ pub fn register_module(owner: Arc<Module>, name: &str, ops: BlockOps) -> Result<
     let disk = Arc::new(Disk {
         owner,
         ops,
+        identity: identity.map(Arc::new),
         write_ranges: WriteRanges::new(),
+        claims: RwLock::new(Vec::new()),
         lifecycle: Mutex::new(()),
         activity: AtomicUsize::new(0),
     });
@@ -743,6 +885,7 @@ fn register(
         name.as_bytes(),
         DeviceNodeKind::Block {
             sectors: block_count * sectors_per_block,
+            identity: device.disk.identity.clone(),
             partition: metadata,
         },
         0o660,

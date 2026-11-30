@@ -13,18 +13,64 @@ index cac2f35..af08450 100644
   #error "Please port gnulib getlocalename_l-unsafe.c to your platform! Report this to bug-gnulib."
  #endif
 diff --git a/lib/mountlist.c b/lib/mountlist.c
-index 77ea8ce..5b97a0c 100644
 --- a/lib/mountlist.c
 +++ b/lib/mountlist.c
-@@ -1244,7 +1244,7 @@ read_file_system_list (bool need_fs_type)
-   }
+@@ -65,7 +65,10 @@
+                                    also (obsolete) 4.3BSD, SunOS */
+ # include <mntent.h>
+ # include <sys/types.h>
+-# if defined __ANDROID__        /* Android */
++# if defined __roanix__
++#  undef MOUNTED
++#  define MOUNTED "/proc/mounts"
++# elif defined __ANDROID__      /* Android */
+    /* Bionic versions from between 2014-01-09 and 2015-01-08 define MOUNTED to
+       an incorrect value; older Bionic versions don't define it at all.  */
+ #  undef MOUNTED
+@@ -401,7 +404,8 @@
+
  #endif
- 
--#if MOUNTED_NOT_PORTED
-+#if MOUNTED_NOT_PORTED && !defined __roanix__
- # error "Please port gnulib mountlist.c to your platform!"
- #endif
- 
+
+-#if defined MOUNTED_GETMNTENT1 && (defined __linux__ || defined __ANDROID__) /* GNU/Linux, Android */
++#if defined MOUNTED_GETMNTENT1 && (defined __linux__ || defined __ANDROID__ \
++                                  || defined __roanix__)
+
+ /* Unescape the paths in mount tables.
+    STR is updated in place.  */
+@@ -453,7 +457,7 @@
+ #ifdef MOUNTED_GETMNTENT1       /* glibc, HP-UX, Cygwin, Android,
+                                    also (obsolete) 4.3BSD, SunOS */
+   {
+-# if defined __linux__ || defined __ANDROID__
++# if defined __linux__ || defined __ANDROID__ || defined __roanix__
+     /* Try parsing mountinfo first, as that make device IDs available.
+        Note we could use libmount routines to simplify this parsing a little
+        (and that code is in previous versions of this function), however
+@@ -548,7 +552,7 @@
+           goto free_then_fail;
+       }
+     else /* fallback to /proc/self/mounts (/etc/mtab).  */
+-# endif /* __linux__ || __ANDROID__ */
++# endif /* __linux__ || __ANDROID__ || __roanix__ */
+       {
+         char const *table = MOUNTED;
+
+diff --git a/lib/save-cwd.c b/lib/save-cwd.c
+--- a/lib/save-cwd.c
++++ b/lib/save-cwd.c
+@@ -59,7 +59,12 @@
+ {
+   cwd->name = NULL;
+
++#ifdef __roanix__
++  /* Use the pathname fallback until Roanix provides fchdir.  */
++  cwd->desc = -1;
++#else
+   cwd->desc = open (".", O_SEARCH | O_CLOEXEC);
++#endif
+   if (cwd->desc < 0)
+     {
+       cwd->name = getcwd (NULL, 0);
 diff --git a/src/stat.c b/src/stat.c
 index e682bc6..922a810 100644
 --- a/src/stat.c

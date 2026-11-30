@@ -30,7 +30,7 @@ use log::{debug, info, trace};
 
 use crate::{
     arch::cpu::TrapFrame,
-    fs::{FileRef, IoctlContext, PathAnchor, PollEvents, VnodeKey, VnodeKind},
+    fs::{FileRef, IoctlContext, PathAnchor, PollEvents, VnodeKey},
     mem::{self, USER_ADDRESS_MAX, USER_ADDRESS_MIN, VmSpace},
     sys::{
         event::{Event, EventListener},
@@ -220,17 +220,58 @@ impl Descriptor {
     }
 }
 
-#[derive(Clone)]
 struct DescriptorEntry {
     handle: OpenHandle,
     descriptor: Descriptor,
     close_on_exec: bool,
 }
 
-#[derive(Clone)]
-struct WorkingDirectory {
-    path: Vec<u8>,
-    anchor: PathAnchor,
+impl DescriptorEntry {
+    /// Installs one descriptor's ownership of its open description.
+    fn new(descriptor: Descriptor, close_on_exec: bool) -> Self {
+        if let Descriptor::File(file) = &descriptor {
+            file.retain_lock_handle();
+        }
+
+        Self {
+            handle: OpenHandle::for_descriptor(&descriptor),
+            descriptor,
+            close_on_exec,
+        }
+    }
+
+    /// Releases this process's POSIX locks before its slot can be reused.
+    fn release_process_locks(&self, pid: usize) -> bool {
+        if let Descriptor::File(file) = &self.descriptor
+            && !file.is_path()
+        {
+            crate::fs::advisory::close_process_file(file, pid)
+        } else {
+            false
+        }
+    }
+}
+
+impl Clone for DescriptorEntry {
+    fn clone(&self) -> Self {
+        if let Descriptor::File(file) = &self.descriptor {
+            file.retain_lock_handle();
+        }
+
+        Self {
+            handle: self.handle.clone(),
+            descriptor: self.descriptor.clone(),
+            close_on_exec: self.close_on_exec,
+        }
+    }
+}
+
+impl Drop for DescriptorEntry {
+    fn drop(&mut self) {
+        if let Descriptor::File(file) = &self.descriptor {
+            file.release_lock_handle();
+        }
+    }
 }
 
 struct ProcessRegistry {
@@ -255,11 +296,12 @@ impl DescriptorTable {
         (minimum..self.limit.soft).filter(|&fd| self.slots.get(fd).is_none_or(Option::is_none))
     }
 
-    fn insert(&mut self, index: usize, entry: DescriptorEntry) {
+    /// Installs an entry and hands the displaced description back to the caller.
+    fn insert(&mut self, index: usize, entry: DescriptorEntry) -> Option<DescriptorEntry> {
         if self.slots.len() <= index {
             self.slots.resize_with(index + 1, || None);
         }
-        self.slots[index] = Some(entry);
+        self.slots[index].replace(entry)
     }
 }
 
@@ -275,7 +317,7 @@ pub(crate) struct Process {
     address_space: IrqSpinLock<Arc<VmSpace>>,
     executable: Mutex<Option<ProcessExecutable>>,
     files: Mutex<DescriptorTable>,
-    cwd: Mutex<WorkingDirectory>,
+    cwd: Mutex<PathAnchor>,
     parent: Mutex<Weak<Process>>,
     parent_death_signal: AtomicU8,
     children: Mutex<BTreeMap<usize, Arc<Process>>>,
@@ -310,10 +352,7 @@ impl Process {
         credentials: credentials::Credentials,
     ) -> Arc<Self> {
         let pid = INIT_PID;
-        let cwd = WorkingDirectory {
-            path: b"/".to_vec(),
-            anchor: crate::fs::root_anchor().expect("proc: root filesystem unavailable"),
-        };
+        let cwd = crate::fs::root_anchor().expect("proc: initialized root filesystem");
         let process = Arc::new(Self {
             pid,
             address_space: IrqSpinLock::new(address_space),
@@ -445,12 +484,17 @@ impl Process {
         self.address_space.lock().clone()
     }
 
-    /// Returns the file used to load the current executable image.
-    pub(crate) fn executable(&self) -> Option<FileRef> {
+    /// Reports whether the process still has an executable image.
+    pub(crate) fn has_executable(&self) -> bool {
+        self.executable.lock().is_some()
+    }
+
+    /// Pins the executable path without acquiring another open description.
+    pub(crate) fn executable_anchor(&self) -> Option<PathAnchor> {
         self.executable
             .lock()
             .as_ref()
-            .map(|image| image.file.clone())
+            .map(|image| image.file.path_anchor())
     }
 
     /// Snapshots the NUL-terminated arguments supplied to the current image.
@@ -463,42 +507,6 @@ impl Process {
 
     fn replace_address_space(&self, space: Arc<VmSpace>) -> Arc<VmSpace> {
         core::mem::replace(&mut *self.address_space.lock(), space)
-    }
-
-    /// Resolves a process-relative path into the global VFS namespace.
-    pub(crate) fn resolve_path(&self, path: &[u8]) -> Vec<u8> {
-        let mut combined = Vec::with_capacity(path.len() + 1);
-        if path.first() == Some(&b'/') {
-            combined.extend_from_slice(path);
-        } else {
-            let cwd = self.cwd.lock();
-            combined.extend_from_slice(&cwd.path);
-            if cwd.path.as_slice() != b"/" {
-                combined.push(b'/');
-            }
-            drop(cwd);
-            combined.extend_from_slice(path);
-        }
-
-        let mut components: Vec<&[u8]> = Vec::new();
-        for component in combined.split(|byte| *byte == b'/') {
-            match component {
-                b"" | b"." => {}
-                b".." => {
-                    components.pop();
-                }
-                value => components.push(value),
-            }
-        }
-        if components.is_empty() {
-            return b"/".to_vec();
-        }
-        let mut resolved = Vec::new();
-        for component in components {
-            resolved.push(b'/');
-            resolved.extend_from_slice(component);
-        }
-        resolved
     }
 
     pub(crate) fn credentials(&self) -> credentials::Credentials {
@@ -514,33 +522,20 @@ impl Process {
 
     /// Changes the process working directory.
     pub(crate) fn set_cwd(&self, path: &[u8]) -> Result<()> {
-        let current = self.cwd.lock().clone();
+        let current = self.cwd_anchor();
         let credentials = self.credentials();
-        let anchor = crate::fs::resolve_at(&credentials, &current.anchor, path, true)?;
-        if anchor.vnode().kind() != VnodeKind::Directory {
-            return Err(crate::fs::Error::NotDirectory.into());
-        }
-        crate::fs::vfs::check_access(&credentials, anchor.vnode(), crate::fs::vfs::SEARCH)?;
-        let resolved_path = self.resolve_path(path);
-        *self.cwd.lock() = WorkingDirectory {
-            path: resolved_path,
-            anchor,
-        };
+        let anchor = crate::fs::vfs::resolve_working_directory(&credentials, &current, path)?;
+        let retired = core::mem::replace(&mut *self.cwd.lock(), anchor);
+        drop(retired);
         Ok(())
     }
 
     /// Reanchors this process at a newly installed global root filesystem.
     pub(crate) fn reset_cwd(&self) -> Result<()> {
-        *self.cwd.lock() = WorkingDirectory {
-            path: b"/".to_vec(),
-            anchor: crate::fs::root_anchor()?,
-        };
+        let root = crate::fs::root_anchor()?;
+        let retired = core::mem::replace(&mut *self.cwd.lock(), root);
+        drop(retired);
         Ok(())
-    }
-
-    /// Returns the process working directory.
-    pub(crate) fn cwd(&self) -> Vec<u8> {
-        self.cwd.lock().path.clone()
     }
 
     /// Returns the file mode creation mask.
@@ -572,7 +567,7 @@ impl Process {
 
     /// Returns the stable namespace location of the process working directory.
     pub(crate) fn cwd_anchor(&self) -> PathAnchor {
-        self.cwd.lock().anchor.clone()
+        self.cwd.lock().clone()
     }
 
     /// Snapshots the old limit and commits the new one only after successful copyout.
@@ -615,18 +610,15 @@ impl Process {
     ) -> Result<i32> {
         let mut files = self.files.lock();
         let index = files.available(minimum).next().ok_or(Error::TooManyFiles)?;
-        files.insert(index, make());
+        let displaced = files.insert(index, make());
+        debug_assert!(displaced.is_none());
         Ok(index as i32)
     }
 
     /// Installs an open file and returns its new descriptor number.
     pub(crate) fn install_file(&self, file: FileRef, close_on_exec: bool) -> Result<i32> {
         self.install_descriptor(
-            DescriptorEntry {
-                handle: OpenHandle::new(),
-                descriptor: Descriptor::File(file),
-                close_on_exec,
-            },
+            DescriptorEntry::new(Descriptor::File(file), close_on_exec),
             0,
         )
     }
@@ -637,22 +629,25 @@ impl Process {
         descriptor: Descriptor,
         close_on_exec: bool,
     ) -> Result<i32> {
-        self.install_descriptor_from(0, || DescriptorEntry {
-            handle: OpenHandle::for_descriptor(&descriptor),
-            descriptor,
-            close_on_exec,
-        })
+        self.install_descriptor_from(0, || DescriptorEntry::new(descriptor, close_on_exec))
     }
 
     /// Returns a cloned descriptor table entry.
     pub(crate) fn descriptor(&self, fd: i32) -> Option<Descriptor> {
+        self.with_descriptor(fd, Descriptor::clone)
+    }
+
+    /// Borrows a descriptor under the table lock without extending its lifetime.
+    /// The callback may only inspect the descriptor or copy pinned metadata.
+    pub(crate) fn with_descriptor<T>(
+        &self,
+        fd: i32,
+        inspect: impl FnOnce(&Descriptor) -> T,
+    ) -> Option<T> {
         let index = usize::try_from(fd).ok()?;
-        self.files
-            .lock()
-            .slots
-            .get(index)?
-            .as_ref()
-            .map(|entry| entry.descriptor.clone())
+        let files = self.files.lock();
+        let entry = files.slots.get(index)?.as_ref()?;
+        Some(inspect(&entry.descriptor))
     }
 
     /// Resolves several descriptors under one descriptor-table lock.
@@ -724,7 +719,15 @@ impl Process {
             return Err(Error::TooManyFiles);
         }
         entry.close_on_exec = close_on_exec;
-        files.insert(new_index, entry);
+        let displaced = files.insert(new_index, entry);
+        let wake_locks = displaced
+            .as_ref()
+            .is_some_and(|entry| entry.release_process_locks(self.pid));
+        drop(files);
+        if wake_locks {
+            crate::fs::advisory::wake_waiters();
+        }
+        drop(displaced);
         Ok(new_fd)
     }
 
@@ -761,30 +764,44 @@ impl Process {
         let Some(slot) = files.slots.get_mut(index) else {
             return false;
         };
-        slot.take().is_some()
+        let retired = slot.take();
+        let wake_locks = retired
+            .as_ref()
+            .is_some_and(|entry| entry.release_process_locks(self.pid));
+        drop(files);
+        if wake_locks {
+            crate::fs::advisory::wake_waiters();
+        }
+        retired.is_some()
     }
 
+    /// Withdraws close-on-exec descriptions before releasing their backends.
     fn finish_exec_descriptors(&self, standard_file: Option<FileRef>) {
+        let mut retired = Vec::new();
+        let mut wake_locks = false;
         let mut files = self.files.lock();
         for slot in &mut files.slots {
-            if slot.as_ref().is_some_and(|entry| entry.close_on_exec) {
-                *slot = None;
+            if let Some(entry) = slot.as_ref().filter(|entry| entry.close_on_exec) {
+                wake_locks |= entry.release_process_locks(self.pid);
+                retired.extend(slot.take());
             }
         }
         if let Some(file) = standard_file {
             for fd in 0..3 {
                 if files.slots.get(fd).is_none_or(Option::is_none) {
-                    files.insert(
+                    let displaced = files.insert(
                         fd,
-                        DescriptorEntry {
-                            handle: OpenHandle::new(),
-                            descriptor: Descriptor::File(file.clone()),
-                            close_on_exec: false,
-                        },
+                        DescriptorEntry::new(Descriptor::File(file.clone()), false),
                     );
+                    debug_assert!(displaced.is_none());
                 }
             }
         }
+        drop(files);
+        if wake_locks {
+            crate::fs::advisory::wake_waiters();
+        }
+        drop(retired);
     }
 
     /// Returns the process session identifier.
@@ -812,7 +829,8 @@ impl Process {
 
     /// Records the process controlling terminal.
     pub(crate) fn set_controlling_tty(&self, file: FileRef) {
-        *self.controlling_tty.lock() = Some(file);
+        let retired = self.controlling_tty.lock().replace(file);
+        drop(retired);
     }
 
     /// Relinquishes a matching controlling terminal.
@@ -822,7 +840,9 @@ impl Process {
             .as_ref()
             .is_some_and(|file| file.vnode().key() == key)
         {
-            *terminal = None;
+            let retired = terminal.take();
+            drop(terminal);
+            drop(retired);
         }
     }
 
@@ -836,7 +856,8 @@ impl Process {
         }
         self.session.store(self.pid, Ordering::Release);
         self.process_group.store(self.pid, Ordering::Release);
-        *self.controlling_tty.lock() = None;
+        let retired = self.controlling_tty.lock().take();
+        drop(retired);
         Ok(self.pid)
     }
 
@@ -902,7 +923,17 @@ impl Process {
         let parent = self.parent.lock().upgrade();
         let executable = self.executable.lock().take();
         drop(executable);
-        self.files.lock().slots.clear();
+        let mut files = self.files.lock();
+        let retired = core::mem::take(&mut files.slots);
+        let mut wake_locks = false;
+        for entry in retired.iter().flatten() {
+            wake_locks |= entry.release_process_locks(self.pid);
+        }
+        drop(files);
+        if wake_locks {
+            crate::fs::advisory::wake_waiters();
+        }
+        drop(retired);
         cgroup::exited(self.pid);
         if let Some(parent) = &parent {
             let _children = parent.children.lock();

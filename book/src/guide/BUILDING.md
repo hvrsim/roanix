@@ -23,8 +23,9 @@ again. It reuses build outputs that are still current.
 ```
 
 The default build produces a standalone raw disk for x86_64 PCs in
-`build/dist/`. It includes a read-only system partition. On a physical PC, you
-need UEFI or legacy BIOS and a storage controller that Roanix supports.
+`build/dist/`. Roanix mounts its ext4 system partition read-write by default.
+On a physical PC, you need UEFI or legacy BIOS and a storage controller that
+Roanix supports.
 Use `./x.py image --format iso` to build a live ISO that loads the system into
 memory. For an ISO build, check the host with `./x.py doctor image --format iso`.
 
@@ -88,3 +89,27 @@ staged packages, editable worktrees, and finished images. Preview cache
 cleanup with `./x.py cache prune --dry-run`.
 
 Run `./x.py --help` for the full command list.
+
+## Mount writable data volumes
+
+Use `mount -t ext4 /dev/nvme1n1p1 /mnt` to attach an ext4 data partition at an
+existing directory. Use `-t vfat` for FAT32 and `-o ro` for a read-only mount.
+Run `mount` to list attachments, `df -h` to check space, and `stat -f /mnt` to
+inspect a filesystem.
+
+To mount the boot partition read-only, add `ro` to the kernel command line.
+The default QEMU runner uses a temporary snapshot, so its writes are discarded
+on exit.
+
+Writable mounts support file creation, buffered reads and writes, append,
+truncation, directory creation, rename, and removal. Ext4 also supports
+symlinks and hard links. FAT32 has no native hard links, symlinks, or Unix
+ownership. Roanix uses UTF-8 names for writable FAT32 mounts and returns
+`EBUSY` when removing or replacing a FAT32 entry with an open descriptor or
+an active mapping.
+
+Writable mounts reserve their disk range against overlapping mounts and raw
+writes. Both filesystems support copy-on-write `MAP_PRIVATE` mappings and
+read-only `MAP_SHARED` mappings. Writable `MAP_SHARED` mappings return
+`EACCES`. Close mappings and unmount data volumes to flush changes and
+release the disk claim.

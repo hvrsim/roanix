@@ -1760,8 +1760,8 @@ unsafe extern "C" fn shim_block_register(
         // SAFETY: the ABI requires a NUL-terminated name.
         let name = unsafe { borrow_str(name) }?;
         // SAFETY: the ABI requires a readable size-prefixed operation table.
-        let operations = unsafe { block::copy_ops(operations) }?;
-        let device = block::register_module(owner, name, operations)?;
+        let (operations, identity) = unsafe { block::copy_registration(operations) }?;
+        let device = block::register_module(owner, name, operations, identity)?;
         // SAFETY: the ABI requires writable output storage.
         unsafe { write_out(out, obj::handle(&device)) };
         Ok(())

@@ -8,7 +8,7 @@
 //! Third-party notices and provenance are in the repository-root `COPYING` file.
 
 use super::{
-    Error, Result,
+    Error, Result, VmObject,
     metadata::NoSleep,
     owner::{Owned, OwnerLock, OwnerRef},
 };
@@ -184,9 +184,14 @@ impl MapRef {
         self.map.state.lock().shared = true;
     }
     pub(super) fn slice(&self, start: u64, count: u64) -> Result<Self> {
-        self.map.copy_range(start, count, false)
+        self.map.copy_range(start, count, false, None)
     }
-    pub(super) fn copy_for_fork(&self, start: u64, count: u64) -> Result<Option<Self>> {
+    pub(super) fn copy_for_fork(
+        &self,
+        start: u64,
+        count: u64,
+        file: Option<(&VmObject, u64)>,
+    ) -> Result<Option<Self>> {
         let state = self.map.state.read();
         let start = start as usize;
         let count = count as usize;
@@ -197,7 +202,7 @@ impl MapRef {
             .any(|slot| slot.0.page.write_windows.load(Ordering::Acquire) != 0);
         drop(state);
         writers
-            .then(|| self.map.copy_range(start as u64, count as u64, true))
+            .then(|| self.map.copy_range(start as u64, count as u64, true, file))
             .transpose()
     }
 }
@@ -453,7 +458,13 @@ impl AnonymousMap {
             .expect("mem: amap reference overflow");
         state.adjust(offset, length, 1);
     }
-    fn copy_range(&self, start: u64, count: u64, copy_writers: bool) -> Result<MapRef> {
+    fn copy_range(
+        &self,
+        start: u64,
+        count: u64,
+        copy_writers: bool,
+        file: Option<(&VmObject, u64)>,
+    ) -> Result<MapRef> {
         let copy = Self::with_owner(count, self.owner().clone())?;
         let mut owner = self.owner().write();
         let start = start as usize;
@@ -462,10 +473,22 @@ impl AnonymousMap {
         for index in 0..count {
             let slot = self.state.get(&owner).slots[start + index].clone();
             if let Some(mut slot) = slot {
+                if slot.0.page.file_copy_discarded() {
+                    continue;
+                }
                 if copy_writers
                     && slot.0.page.write_windows.load(Ordering::Acquire) != 0
                     && let Some(page) = slot.0.page.copy_wired_locked(index as u64, &mut owner)?
                 {
+                    if let Some((object, first_page)) = file
+                        && !object.track_fork_copy(
+                            first_page + index as u64,
+                            &slot.0.page,
+                            &page,
+                        )?
+                    {
+                        continue;
+                    }
                     slot = Slot::new(page)?;
                 }
                 copy.map
@@ -523,6 +546,7 @@ impl AnonymousMap {
         index: u64,
         expected: Option<&AnonymousRef>,
         replacement: Option<Slot>,
+        discard_slot: bool,
         install: impl FnOnce() -> Result<()>,
     ) -> Result<bool> {
         let mut state = self.state.lock();
@@ -559,6 +583,8 @@ impl AnonymousMap {
         install()?;
         if let Some(slot) = replacement {
             state.insert(index as usize, slot);
+        } else if discard_slot {
+            state.remove(index as usize);
         }
         Ok(true)
     }

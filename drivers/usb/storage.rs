@@ -394,12 +394,7 @@ struct Interface {
 
 impl Interface {
     /// Publishes one logical unit and rescans its partitions while its context is live.
-    fn publish(&mut self, device: Device, disk: Disk) -> Result<()> {
-        let controller = device.integer(c"usb.controller")?;
-        let slot = device.integer(c"usb.slot")?;
-        let interface = device.integer(c"usb.interface")?;
-        let name = CString::new(format!("usb{controller}-{slot}-{interface}-{}", disk.lun))
-            .map_err(|_| Error::from_status(ddk::EINVAL))?;
+    fn publish(&mut self, disk: Disk) -> Result<()> {
         let disk = Box::new(disk);
         let operations = raw::BlockOps {
             size: raw::BLOCK_OPS_SIZE,
@@ -415,8 +410,23 @@ impl Interface {
             discard: None,
         };
 
-        // SAFETY: the box keeps the callback address stable through unregister.
-        let registration = unsafe { BlockRegistration::register(&name, &operations) }?;
+        // Let the block registry reserve the first available number. It keeps
+        // the name occupied until the disk and its partitions are removed.
+        let mut index = 0u32;
+        let registration = loop {
+            let name = CString::new(format!("udisk{index}")).expect("USB disk name");
+
+            // SAFETY: the box keeps the callback address stable through unregister.
+            match unsafe { BlockRegistration::register(&name, &operations) } {
+                Ok(registration) => break registration,
+                Err(error) if error.status() == ddk::EEXIST => {
+                    index = index
+                        .checked_add(1)
+                        .ok_or(Error::from_status(ddk::ENOSPC))?;
+                }
+                Err(error) => return Err(error),
+            }
+        };
         if registration.rescan().is_err() {
             ddk::log(ddk::LOG_WARN, c"USB disk partition scan failed");
         }
@@ -511,14 +521,11 @@ unsafe extern "C" fn probe(_: *mut c_void, pointer: *const raw::Device, _: usize
         for lun in 0..=max_lun {
             let capacity = { Capacity::read(&mut transport.lock(), lun) };
             let publish = capacity.and_then(|capacity| {
-                interface.publish(
-                    device,
-                    Disk {
-                        transport: Arc::clone(&transport),
-                        lun,
-                        capacity,
-                    },
-                )
+                interface.publish(Disk {
+                    transport: Arc::clone(&transport),
+                    lun,
+                    capacity,
+                })
             });
             if let Err(error) = publish {
                 last_failure = error;

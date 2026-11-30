@@ -37,6 +37,14 @@ index efa33af..8bbc754 100644
  /* very basic ioctls, should be available everywhere */
  # ifndef BLKROSET
  #  define BLKROSET   _IO(0x12,93)	/* set device read-only (0 = read-write) */
+diff --git util-linux-clean/libmount/src/hooks.c util-linux-workdir/libmount/src/hooks.c
+--- util-linux-clean/libmount/src/hooks.c
++++ util-linux-workdir/libmount/src/hooks.c
+@@ -53,2 +53,4 @@
++#elif defined(__roanix__)
++	&hookset_mount_legacy
+ #endif
+ };
 diff --git util-linux-clean/libmount/src/libmount.h.in util-linux-workdir/libmount/src/libmount.h.in
 index d893c26..2218d41 100644
 --- util-linux-clean/libmount/src/libmount.h.in

@@ -754,7 +754,9 @@ pub fn remove(device: &Arc<Device>) -> Result<()> {
         let usb = device.usb_interface();
         if let Some(parent) = device.parent() {
             let mut children = parent.inner.lock();
-            children.children.retain(|child| !Arc::ptr_eq(child, device));
+            children
+                .children
+                .retain(|child| !Arc::ptr_eq(child, device));
             if usb.is_some() {
                 USB_GENERATION.fetch_add(1, Ordering::Release);
             }

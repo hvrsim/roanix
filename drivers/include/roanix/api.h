@@ -174,6 +174,20 @@ struct rdf_block_ops {
     int32_t (*discard)(void *context, uint64_t lba, uint32_t blocks);
 };
 
+/* Optional block device identity. Text is padded with spaces or NUL bytes. */
+struct rdf_block_identity {
+    uint8_t serial[20];
+    uint8_t model[40];
+    uint8_t firmware_rev[8];
+    uint32_t namespace_id; /* Zero indicates no namespace identifier. */
+};
+
+/* Set ops.size to sizeof this record and pass &record.ops to block_register. */
+struct rdf_block_ops_with_identity {
+    struct rdf_block_ops ops;
+    struct rdf_block_identity identity;
+};
+
 /* Serial framing parameters handed to a console backend. */
 struct rdf_serial_framing {
     uint32_t baud;

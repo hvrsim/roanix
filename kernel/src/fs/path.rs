@@ -22,6 +22,7 @@ pub(crate) struct Components<'a> {
 }
 
 impl<'a> Components<'a> {
+    /// Starts a borrowing component iterator at the beginning of the path.
     fn new(path: &'a [u8]) -> Self {
         Self { path, position: 0 }
     }
@@ -33,16 +34,21 @@ impl<'a> Components<'a> {
 }
 
 impl<'a> Iterator for Components<'a> {
+    /// A nonempty component borrowed from the original pathname.
     type Item = &'a [u8];
 
+    /// Skips redundant separators and yields the next nonempty component.
     fn next(&mut self) -> Option<&'a [u8]> {
         while self.position < self.path.len() && self.path[self.position] == b'/' {
             self.position += 1;
         }
+
         if self.position == self.path.len() {
             return None;
         }
+
         let start = self.position;
+
         while self.position < self.path.len() && self.path[self.position] != b'/' {
             self.position += 1;
         }
@@ -63,8 +69,11 @@ pub(crate) struct ParsedPath<'a> {
 /// Validates and splits a byte path without imposing UTF-8 semantics.
 pub(crate) fn parse(path: &[u8]) -> Result<ParsedPath<'_>> {
     validate_path(path)?;
-    for component in Components::new(path) {
-        validate_name(component)?;
+
+    // The full-path check already rejects NUL. The component iterator
+    // excludes empty slices and separators, leaving only the length limit.
+    if Components::new(path).any(|component| component.len() > MAX_NAME_LEN) {
+        return Err(Error::NameTooLong);
     }
 
     Ok(ParsedPath {
@@ -90,9 +99,11 @@ pub(crate) fn split_parent(path: &[u8]) -> Result<ParentPath<'_>> {
 
     let trailing_slash = path.last() == Some(&b'/');
     let mut end = path.len();
+
     while end > 1 && path[end - 1] == b'/' {
         end -= 1;
     }
+
     let path = &path[..end];
     let split = path.iter().rposition(|byte| *byte == b'/');
     let (parent, name) = match split {
@@ -102,6 +113,7 @@ pub(crate) fn split_parent(path: &[u8]) -> Result<ParentPath<'_>> {
     };
 
     validate_leaf_name(name)?;
+
     Ok(ParentPath {
         parent,
         name,
@@ -112,9 +124,11 @@ pub(crate) fn split_parent(path: &[u8]) -> Result<ParentPath<'_>> {
 /// Validates a directory-entry name.
 pub(crate) fn validate_leaf_name(name: &[u8]) -> Result<()> {
     validate_name(name)?;
+
     if name == b"." || name == b".." {
         return Err(Error::InvalidArgument);
     }
+
     Ok(())
 }
 
@@ -123,28 +137,36 @@ pub(crate) fn validate_symlink_target(target: &[u8]) -> Result<()> {
     if target.is_empty() || target.contains(&0) {
         return Err(Error::InvalidArgument);
     }
+
     if target.len() > MAX_PATH_LEN {
         return Err(Error::NameTooLong);
     }
+
     Ok(())
 }
 
+/// Rejects empty paths, embedded NUL bytes, and overlong inputs.
 fn validate_path(path: &[u8]) -> Result<()> {
     if path.len() > MAX_PATH_LEN {
         return Err(Error::NameTooLong);
     }
+
     if path.is_empty() || path.contains(&0) {
         return Err(Error::InvalidArgument);
     }
+
     Ok(())
 }
 
+/// Checks the byte length and reserved bytes of a single component.
 fn validate_name(name: &[u8]) -> Result<()> {
     if name.len() > MAX_NAME_LEN {
         return Err(Error::NameTooLong);
     }
+
     if name.is_empty() || name.contains(&0) || name.contains(&b'/') {
         return Err(Error::InvalidArgument);
     }
+
     Ok(())
 }

@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+fatfs = { git = "https://github.com/rafalh/rust-fatfs", rev = "38b3a7950bf0e765e34286d1dfe76c519ee347e2", default-features = false, features = ["alloc", "lfn", "unicode", "log_level_error"] }
+rsext4 = { version = "=0.9.2", default-features = false }
 log = "0.4.22"
 xmas-elf = "0.9.1"
 rustc-demangle = "0.1"

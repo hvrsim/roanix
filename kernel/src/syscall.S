@@ -7,7 +7,7 @@ syscall_table:
     .quad syscall_thread_set_pointer
     .quad syscall_futex_wait
     .quad syscall_futex_wake
-    .quad syscall_file_open
+    .quad syscall_not_implemented # 4 reserved
     .quad syscall_file_close
     .quad syscall_file_read
     .quad syscall_file_write
@@ -30,19 +30,19 @@ syscall_table:
     .quad syscall_process_kill
     .quad syscall_file_chdir
     .quad syscall_file_getcwd
-    .quad syscall_file_access
-    .quad syscall_file_stat
-    .quad syscall_file_fstat
+    .quad syscall_not_implemented # 27 reserved
+    .quad syscall_not_implemented # 28 reserved
+    .quad syscall_not_implemented # 29 reserved
     .quad syscall_file_fcntl
     .quad syscall_file_pipe
     .quad syscall_file_readdir
-    .quad syscall_file_readlink
-    .quad syscall_file_unlink
+    .quad syscall_not_implemented # 33 reserved
+    .quad syscall_not_implemented # 34 reserved
     .quad syscall_clock_sleep
-    .quad syscall_file_mkdir
+    .quad syscall_not_implemented # 36 reserved
     .quad syscall_process_gettid
-    .quad syscall_file_fchmod
-    .quad syscall_file_rename
+    .quad syscall_not_implemented # 38 reserved
+    .quad syscall_not_implemented # 39 reserved
     .quad syscall_file_poll
     .quad syscall_system_uname
     .quad syscall_signal_action
@@ -122,9 +122,11 @@ syscall_table:
     .quad syscall_process_set_res_ids
     .quad syscall_process_getgroups
     .quad syscall_process_setgroups
-    .quad syscall_file_fchown
+    .quad syscall_not_implemented # 119 reserved
     .quad syscall_file_fchownat
     .quad syscall_process_set_re_ids
+    .quad syscall_file_flock
+    .quad syscall_file_ftruncate
 .size syscall_table, . - syscall_table
 
 .globl syscall_table_count

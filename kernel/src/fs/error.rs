@@ -64,6 +64,7 @@ pub enum Error {
 }
 
 impl fmt::Display for Error {
+    /// Writes a short human-readable description of the filesystem error.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::NotFound => "not found",
@@ -98,13 +99,15 @@ impl fmt::Display for Error {
 
 /// Preserve VM capacity failures at the filesystem boundary.
 impl From<crate::mem::Error> for Error {
+    /// Preserves memory, capacity, and address failures when returning through the VFS.
     fn from(error: crate::mem::Error) -> Self {
         use crate::mem::Error as VmError;
+
         match error {
             VmError::OutOfMemory => Self::OutOfMemory,
             VmError::LimitExceeded | VmError::SwapUnavailable => Self::NoSpace,
             VmError::InvalidAddress => Self::FileTooLarge,
-            VmError::CorruptSwap | VmError::Io | VmError::Pmap => Self::Io,
+            VmError::CorruptSwap | VmError::Io | VmError::FileEof | VmError::Pmap => Self::Io,
             VmError::AlreadyMapped | VmError::NotMapped | VmError::Protection => {
                 Self::InvalidArgument
             }

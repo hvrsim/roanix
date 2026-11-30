@@ -122,7 +122,7 @@ extern "C" fn rsignal_return(frame: &mut TrapFrame) -> *mut TrapFrame {
     // faults may sleep, so interrupts must be deliverable during this work.
     crate::arch::irqset(true);
     super::exit_current_thread_if_process_exited();
-    if let Err(signal) = deliver_pending(frame) {
+    if let Err(signal) = deliver_pending(frame, None) {
         // Return through the delivery scopes before abandoning this stack,
         // releasing every temporary process and address-space reference.
         super::exit_current_signal(signal);
@@ -144,8 +144,12 @@ fn siginfo(info: SignalInfo) -> [u8; SIGNALFD_RECORD_SIZE] {
     let mut record = [0u8; SIGNALFD_RECORD_SIZE];
     record[0..4].copy_from_slice(&u32::from(info.signal).to_ne_bytes());
     record[8..12].copy_from_slice(&info.code.to_ne_bytes());
-    record[16..20].copy_from_slice(&info.sender_pid.to_ne_bytes());
-    record[20..24].copy_from_slice(&info.sender_uid.to_ne_bytes());
+    if let Some(address) = info.fault_address {
+        record[16..24].copy_from_slice(&address.to_ne_bytes());
+    } else {
+        record[16..20].copy_from_slice(&info.sender_pid.to_ne_bytes());
+        record[20..24].copy_from_slice(&info.sender_uid.to_ne_bytes());
+    }
     record
 }
 
@@ -155,6 +159,7 @@ struct SignalInfo {
     code: i32,
     sender_pid: u32,
     sender_uid: u32,
+    fault_address: Option<u64>,
     synchronous: bool,
 }
 
@@ -632,6 +637,7 @@ pub(crate) fn kill(selector: i64, signal: i32) -> Result<()> {
                 code: SI_USER,
                 sender_pid: current.pid() as u32,
                 sender_uid: credentials.users.real,
+                fault_address: None,
                 synchronous: false,
             },
         );
@@ -666,6 +672,7 @@ pub(crate) fn kill_thread(pid: usize, tid: usize, signal: i32) -> Result<()> {
             code: SI_TKILL,
             sender_pid: current.pid() as u32,
             sender_uid: current.credentials().users.real,
+            fault_address: None,
             synchronous: false,
         },
     );
@@ -681,6 +688,7 @@ pub(crate) fn send_kernel(process: &Arc<Process>, signal: u8) {
             code: SI_KERNEL,
             sender_pid: 0,
             sender_uid: 0,
+            fault_address: None,
             synchronous: false,
         },
     );
@@ -713,25 +721,55 @@ pub(crate) fn send_current(signal: u8) {
                 code: SI_KERNEL,
                 sender_pid: 0,
                 sender_uid: 0,
+                fault_address: None,
                 synchronous: true,
             },
         );
     }
 }
 
-/// Delivers one pending signal before returning to userspace.
-fn deliver_pending(frame: &mut TrapFrame) -> core::result::Result<(), u8> {
+/// Delivers a mapped-file failure to the faulting thread with its exact address.
+/// The trap handler calls this with interrupts enabled.
+pub(crate) fn deliver_mapped_file_fault(
+    frame: &mut TrapFrame,
+    address: VirtAddr,
+    error: crate::mem::Error,
+) -> bool {
+    let code = match error {
+        crate::mem::Error::FileEof => 2, // BUS_ADRERR
+        crate::mem::Error::Io => 3,      // BUS_OBJERR
+        _ => return false,
+    };
+    let info = SignalInfo {
+        signal: SIGBUS,
+        code,
+        sender_pid: 0,
+        sender_uid: 0,
+        fault_address: Some(address.as_u64()),
+        synchronous: true,
+    };
+    if let Err(signal) = deliver_pending(frame, Some(info)) {
+        super::exit_current_signal(signal);
+    }
+    true
+}
+
+/// Delivers a synchronous fault or one pending signal before returning to userspace.
+fn deliver_pending(
+    frame: &mut TrapFrame,
+    mut fault: Option<SignalInfo>,
+) -> core::result::Result<(), u8> {
     let Some(process) = super::current() else {
         return Ok(());
     };
     // Queue insertion and suspend setup publish this hint under the state
     // lock; only an empty queue with no saved mask clears it under that lock.
-    if !process.signals.pending_work.load(Ordering::Acquire) {
+    if fault.is_none() && !process.signals.pending_work.load(Ordering::Acquire) {
         return Ok(());
     }
 
     loop {
-        let Some(info) = process.signals.take_deliverable() else {
+        let Some(info) = fault.take().or_else(|| process.signals.take_deliverable()) else {
             if let Some(mask) = process.signals.take_suspend_restore_mask() {
                 process.signals.restore_mask(mask);
             }
@@ -739,6 +777,12 @@ fn deliver_pending(frame: &mut TrapFrame) -> core::result::Result<(), u8> {
         };
         let signal = info.signal;
         let mut action = process.signals.action(signal);
+
+        if info.fault_address.is_some()
+            && (action.handler == SIG_IGN || process.signals.mask() & signal_bit(signal) != 0)
+        {
+            return Err(signal);
+        }
 
         if signal == SIGKILL {
             return Err(signal);
