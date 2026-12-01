@@ -33,6 +33,26 @@ use crate::{
     },
 };
 
+/// Generates one UUID for this boot, independent of the mounted procfs instance.
+fn boot_id() -> &'static [u8; 37] {
+    static BOOT_ID: Once<[u8; 37]> = Once::new();
+    BOOT_ID.call_once(|| {
+        let mut bytes = [0; 16];
+        crate::sys::random::fill_bytes(&mut bytes);
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+
+        let hex = b"0123456789abcdef";
+        let mut uuid = *b"00000000-0000-0000-0000-000000000000\n";
+        let mut digits = uuid.iter_mut().filter(|byte| **byte == b'0');
+        for byte in bytes {
+            *digits.next().unwrap() = hex[usize::from(byte >> 4)];
+            *digits.next().unwrap() = hex[usize::from(byte & 0xf)];
+        }
+        uuid
+    })
+}
+
 /// A procfs instance in the global process and mount namespaces.
 pub struct Procfs {
     id: FilesystemId,
@@ -51,6 +71,10 @@ enum Node {
     Filesystems,
     Cgroups,
     Cmdline,
+    Sys,
+    SysKernel,
+    SysKernelRandom,
+    BootId,
     Process(usize),
     ProcessCmdline(usize),
     Executable(usize),
@@ -80,6 +104,10 @@ impl Node {
             Self::Filesystems => (0, 4),
             Self::Cgroups => (0, 5),
             Self::Cmdline => (0, 6),
+            Self::Sys => (0, 7),
+            Self::SysKernel => (0, 8),
+            Self::SysKernelRandom => (0, 9),
+            Self::BootId => (0, 10),
             Self::Process(pid) => (pid, 1),
             Self::ProcessCmdline(pid) => (pid, 9),
             Self::Executable(pid) => (pid, 8),
@@ -103,7 +131,13 @@ impl Node {
     /// Classifies directories, generated regular files, and symbolic links.
     fn kind(self) -> VnodeKind {
         match self {
-            Self::Root | Self::Process(_) | Self::Fds(_) | Self::FdInfo(_) => VnodeKind::Directory,
+            Self::Root
+            | Self::Sys
+            | Self::SysKernel
+            | Self::SysKernelRandom
+            | Self::Process(_)
+            | Self::Fds(_)
+            | Self::FdInfo(_) => VnodeKind::Directory,
             Self::SelfLink | Self::MountsLink | Self::Executable(_) | Self::FdLink(..) => {
                 VnodeKind::Symlink
             }
@@ -114,7 +148,9 @@ impl Node {
     /// Returns the logical parent for nodes which are directories.
     fn parent(self) -> Result<Self> {
         match self {
-            Self::Root | Self::Process(_) => Ok(Self::Root),
+            Self::Root | Self::Sys | Self::Process(_) => Ok(Self::Root),
+            Self::SysKernel => Ok(Self::Sys),
+            Self::SysKernelRandom => Ok(Self::SysKernel),
             Self::Fds(pid) | Self::FdInfo(pid) => Ok(Self::Process(pid)),
             _ => Err(Error::NotDirectory),
         }
@@ -264,6 +300,7 @@ impl ProcNode {
     fn contents(&self) -> Result<Arc<[u8]>> {
         self.ensure_exists()?;
         let bytes = match self.node {
+            Node::BootId => Ok(boot_id().to_vec()),
             Node::Cmdline => {
                 let mut bytes = crate::sys::cmdline::get().to_vec();
                 bytes.push(b'\n');
@@ -349,7 +386,11 @@ impl ProcNode {
                 (b"mounts", Node::MountsLink),
                 (b"filesystems", Node::Filesystems),
                 (b"cgroups", Node::Cgroups),
+                (b"sys", Node::Sys),
             ],
+            Node::Sys => &[(b"kernel", Node::SysKernel)],
+            Node::SysKernel => &[(b"random", Node::SysKernelRandom)],
+            Node::SysKernelRandom => &[(b"boot_id", Node::BootId)],
             Node::Process(pid) => &[
                 (b"status", Node::Status(pid)),
                 (b"cgroup", Node::Cgroup(pid)),
@@ -518,12 +559,17 @@ impl VnodeOps for ProcNode {
                 b"mounts" => Node::MountsLink,
                 b"filesystems" => Node::Filesystems,
                 b"cgroups" => Node::Cgroups,
+                b"sys" => Node::Sys,
                 _ => {
                     let pid = decimal(name)?;
                     proc::find(pid).ok_or(Error::NotFound)?;
                     Node::Process(pid)
                 }
             },
+            Node::Sys if name == b"kernel" => Node::SysKernel,
+            Node::SysKernel if name == b"random" => Node::SysKernelRandom,
+            Node::SysKernelRandom if name == b"boot_id" => Node::BootId,
+            Node::Sys | Node::SysKernel | Node::SysKernelRandom => return Err(Error::NotFound),
             Node::Process(pid) => match name {
                 b"cmdline" => Node::ProcessCmdline(pid),
                 b"exe" => {

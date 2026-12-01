@@ -162,6 +162,23 @@ crate::syscall_handler! {
 }
 
 crate::syscall_handler! {
+    /// Flushes pending data and metadata for an open file or directory.
+    syscall_file_fsync(_frame, fd: i32 = 0) {
+        let process = current_process()?;
+        let Descriptor::File(file) = process.descriptor(fd).ok_or(Errno::BadFileDescriptor)? else {
+            return Err(Errno::Invalid);
+        };
+
+        if file.is_path() {
+            return Err(Errno::BadFileDescriptor);
+        }
+
+        file.vnode().fsync().map_err(map_fs_error)?;
+        Ok(0)
+    }
+}
+
+crate::syscall_handler! {
     /// Changes the length of an open regular file without moving its offset.
     syscall_file_ftruncate(_frame, fd: i32 = 0, length: i64 = 1) {
         let length = u64::try_from(length).map_err(|_| Errno::Invalid)?;
@@ -179,6 +196,7 @@ crate::syscall_handler! {
         }
 
         file.vnode().truncate(length).map_err(map_fs_error)?;
+        file.path_anchor().notify_parent(crate::proc::inotify::IN_MODIFY);
 
         Ok(0)
     }

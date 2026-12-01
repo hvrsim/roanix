@@ -124,6 +124,16 @@ impl PathAnchor {
         &self.vnode
     }
 
+    /// Notifies directory watchers of a change to this retained entry.
+    pub(crate) fn notify_parent(&self, mask: u32) {
+        if crate::proc::inotify::is_watching()
+            && let Some(location) = &self.location
+        {
+            let _topology = super::namespace::mutation();
+            location.notify_parent(mask);
+        }
+    }
+
     /// Identifies the mount that supplied this namespace location.
     pub(crate) fn mount_id(&self) -> u64 {
         self.mount.id.0

@@ -113,6 +113,16 @@ impl Location {
         self.state.lock().parent.clone()
     }
 
+    /// Sends a named event to watchers of the directory containing this entry.
+    pub fn notify_parent(&self, mask: u32) {
+        let state = self.state.lock();
+        if !state.deleted
+            && let Some(key) = &state.key
+        {
+            crate::proc::inotify::notify(key.parent, mask, 0, Some(&key.name));
+        }
+    }
+
     /// Renders the current absolute path, optionally allowing deleted entries.
     ///
     /// The caller holds the topology gate throughout the snapshot.
