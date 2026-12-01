@@ -1,6 +1,7 @@
 [Unit]
 Description=Roanix Serial Console
 DefaultDependencies=no
+ConditionPathExists=/dev/ttyS0
 
 [Service]
 ExecStart=/usr/bin/bash --login

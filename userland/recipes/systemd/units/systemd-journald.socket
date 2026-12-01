@@ -1,0 +1,10 @@
+[Unit]
+Description=Journal Sockets
+DefaultDependencies=no
+IgnoreOnIsolate=yes
+
+[Socket]
+ListenDatagram=/run/systemd/journal/socket
+ListenStream=/run/systemd/journal/stdout
+PassCredentials=yes
+SocketMode=0666

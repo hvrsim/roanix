@@ -9,6 +9,4 @@ Before=sysinit.target
 Type=oneshot
 ExecStart=/usr/bin/udevadm trigger --type=devices --action=add --settle
 RemainAfterExit=yes
-StandardOutput=kmsg
-StandardError=inherit
 

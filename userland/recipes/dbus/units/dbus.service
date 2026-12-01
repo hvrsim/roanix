@@ -5,7 +5,5 @@ After=dbus.socket
 
 [Service]
 Type=notify
-ExecStart=/usr/bin/dbus-daemon --system --nofork --nopidfile --systemd-activation
-StandardOutput=kmsg
-StandardError=inherit
+ExecStart=/usr/bin/dbus-daemon --system --address=systemd: --nofork --nopidfile --systemd-activation
 Restart=on-failure

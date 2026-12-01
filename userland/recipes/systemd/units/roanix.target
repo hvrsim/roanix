@@ -2,5 +2,5 @@
 Description=Roanix
 Requires=basic.target
 After=basic.target
-Wants=roanix-serial.service
+Wants=dbus.socket roanix-serial.service
 AllowIsolate=yes

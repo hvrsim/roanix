@@ -1,21 +1,24 @@
 #! /bin/sh
 
 version=257
-revision=38
+revision=44
 tarball_url="https://github.com/systemd/systemd/archive/refs/tags/v${version}.tar.gz"
 tarball_blake2b="ada784bbad28f5bdcfb77d232f44d116b77f32df295aeb1b96416ebb37f7a702362fed5a4279d63602ca340687df2e257a917936a9bce12afe811e9f5181e328"
 imagedeps="build-essential python3-jinja2 gperf"
 hostdeps="gcc-host pkg-config"
 builddeps="linux-headers"
-deps="sys-libs libcap util-linux"
+deps="sys-libs libcap libxkbcommon locales pcre2 util-linux"
 
 configure() {
-    # Build PID 1, the service manager, systemctl, and journal tools. Native
-    # boot uses kmsg; optional Linux administration daemons stay disabled.
+    # Build PID 1, the service manager, systemctl, and journal tools. Optional
+    # Linux administration daemons stay disabled.
     meson_configure \
         -Dmode=release \
         -Dauto_features=disabled \
+        -Ddefault-locale=en_US.UTF-8 \
         -Dblkid=enabled \
+        -Dpcre2=enabled \
+        -Dxkbcommon=enabled \
         -Dtests=false \
         -Dtranslations=false \
         -Dgshadow=false \
@@ -37,8 +40,8 @@ configure() {
         -Dpstore=false \
         -Doomd=false \
         -Dlogind=true \
-        -Dhostnamed=false \
-        -Dlocaled=false \
+        -Dhostnamed=true \
+        -Dlocaled=true \
         -Dmachined=false \
         -Dportabled=false \
         -Dsysext=false \
@@ -90,5 +93,7 @@ package() {
         "${dest_dir}/usr/lib/systemd/system-preset/00-roanix.preset"
     install -Dm644 "${recipe_dir}/roanix.conf" \
         "${dest_dir}/usr/lib/systemd/system.conf.d/00-roanix.conf"
+    install -Dm644 "${recipe_dir}/roanix-journald.conf" \
+        "${dest_dir}/usr/lib/systemd/journald.conf.d/00-roanix.conf"
     post_package_strip
 }

@@ -1,0 +1,13 @@
+diff --git a/src/misc/dbus.c b/src/misc/dbus.c
+--- a/src/misc/dbus.c
++++ b/src/misc/dbus.c
+@@ -241,7 +241,8 @@ static void handle_dispatch_status(DBusConnection *conn, DBusDispatchStatus sta
+ 			if (dbus_message_is_signal(msg, "org.freedesktop.DBus.Properties",
+ 						   "PropertiesChanged")) {
+ 				parse_locale_properties(msg, &rmlvo);
+-				if (dbus->cb)
++				if (dbus->cb && (rmlvo.model || rmlvo.layout ||
++						 rmlvo.variant || rmlvo.options))
+ 					dbus->cb(rmlvo.model, rmlvo.layout, rmlvo.variant,
+ 						 rmlvo.options, dbus->data);
+ 			}

@@ -1,0 +1,13 @@
+#! /bin/sh
+
+version=1.0
+revision=2
+imagedeps="libc-l10n"
+
+package() {
+    locale_dir="${dest_dir}/usr/lib/locale"
+    mkdir -p "$locale_dir"
+
+    LC_ALL=C localedef --no-archive -i en_US -f UTF-8 "$locale_dir/en_US.utf8"
+    install -Dm644 /usr/share/doc/libc-l10n/copyright "${dest_dir}/usr/share/licenses/locales/COPYING"
+}

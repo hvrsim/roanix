@@ -127,6 +127,7 @@ syscall_table:
     .quad syscall_process_set_re_ids
     .quad syscall_file_flock
     .quad syscall_file_ftruncate
+    .quad syscall_file_fsync
 .size syscall_table, . - syscall_table
 
 .globl syscall_table_count

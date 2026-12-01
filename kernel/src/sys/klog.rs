@@ -1,4 +1,4 @@
-//! Kernel logging and the /dev/kmsg text device.
+//! Kernel logging and its text and record-oriented device views.
 //!
 //! Producers format without allocating, then append to a bounded byte ring.
 //! The ring lock protects only byte copies and positions. Console I/O and
@@ -62,6 +62,17 @@ impl Level {
     /// Returns the driver ABI value.
     pub(crate) const fn as_raw(self) -> u8 {
         self as u8
+    }
+
+    /// Maps the driver severity to a syslog priority.
+    fn syslog_priority(self) -> u16 {
+        match self {
+            Self::Emergency => 0,
+            Self::Error => 3,
+            Self::Warn => 4,
+            Self::Info => 6,
+            Self::Debug | Self::Trace => 7,
+        }
     }
 
     /// Returns the severity glyph and its console SGR parameters.
@@ -161,7 +172,14 @@ impl log::Log for Logger {
         let location = record.file().map(|file| (file, record.line().unwrap_or(0)));
         let target = record.target();
         let tag = target.rsplit_once("::").map_or(target, |(_, name)| name);
-        write_message(record.level().into(), tag, location, *record.args());
+        let level = Level::from(record.level());
+        write_message(
+            level,
+            level.syslog_priority(),
+            tag,
+            location,
+            *record.args(),
+        );
     }
 
     /// Messages are published synchronously.
@@ -170,12 +188,13 @@ impl log::Log for Logger {
 
 /// Emits a driver or userspace message tagged by its origin.
 pub(crate) fn emit(level: Level, target: &str, args: fmt::Arguments<'_>) {
-    write_message(level, target, None, args);
+    write_message(level, level.syslog_priority(), target, None, args);
 }
 
 /// Formats one message and publishes it to the ring before any console I/O.
 fn write_message(
     level: Level,
+    priority: u16,
     target: &str,
     location: Option<(&str, u32)>,
     args: fmt::Arguments<'_>,
@@ -205,7 +224,7 @@ fn write_message(
     });
     let text = line.finish(result);
 
-    RING.lock().append(text);
+    RING.lock().append(priority, text);
     ARRIVAL.wake_all();
     if level <= console_level() && CONSOLE_READY.load(Acquire) {
         write_console(
@@ -264,7 +283,7 @@ pub(crate) fn emergency(args: fmt::Arguments<'_>) {
         arch::console_write(text);
     }
     if let Some(mut ring) = RING.try_lock() {
-        ring.append(text);
+        ring.append(Level::Emergency.syslog_priority(), text);
     }
 }
 
@@ -315,68 +334,153 @@ impl Write for Line {
     }
 }
 
-/// Circular text storage addressed by absolute byte offsets.
+/// Position of a record, with a byte offset for partial text reads.
+#[derive(Clone, Copy)]
+struct Cursor {
+    position: u64,
+    sequence: u64,
+    offset: usize,
+}
+
+impl Cursor {
+    fn advance(&mut self, len: usize) {
+        self.position += (HEADER_SIZE + len) as u64;
+        self.sequence += 1;
+        self.offset = 0;
+    }
+}
+
+// Each record starts with a byte length, syslog priority, and boot-relative time.
+const HEADER_SIZE: usize = 12;
+const RECORD_CAPACITY: usize = 64 + LINE_CAPACITY * 4;
+
 struct Ring {
     bytes: [u8; RING_CAPACITY],
-    start: u64,
+    oldest: Cursor,
     end: u64,
 }
 
 impl Ring {
-    /// Creates empty history suitable for static initialization.
     const fn new() -> Self {
         Self {
             bytes: [0; RING_CAPACITY],
-            start: 0,
+            oldest: Cursor {
+                position: 0,
+                sequence: 0,
+                offset: 0,
+            },
             end: 0,
         }
     }
 
-    /// Appends a formatted line, evicting through newlines to make room.
-    fn append(&mut self, line: &[u8]) {
-        debug_assert!(line.len() <= LINE_CAPACITY && line.last() == Some(&b'\n'));
-        let end = self.end + line.len() as u64;
-        while end - self.start > RING_CAPACITY as u64 {
-            while self.bytes[Self::index(self.start)] != b'\n' {
-                self.start += 1;
-            }
-            self.start += 1;
+    fn append(&mut self, priority: u16, text: &[u8]) {
+        debug_assert!(text.len() <= LINE_CAPACITY && text.last() == Some(&b'\n'));
+        let end = self.end + (HEADER_SIZE + text.len()) as u64;
+        while end - self.oldest.position > RING_CAPACITY as u64 {
+            let (len, _, _) = self.header(self.oldest.position);
+            self.oldest.advance(len);
         }
 
-        let index = Self::index(self.end);
-        let first = line.len().min(RING_CAPACITY - index);
-        self.bytes[index..index + first].copy_from_slice(&line[..first]);
-        self.bytes[..line.len() - first].copy_from_slice(&line[first..]);
+        let mut header = [0; HEADER_SIZE];
+        header[..2].copy_from_slice(&(text.len() as u16).to_le_bytes());
+        header[2..4].copy_from_slice(&priority.to_le_bytes());
+        let usec = crate::sys::clock::monotonic_ns_or_zero() / 1000;
+        header[4..].copy_from_slice(&usec.to_le_bytes());
+        self.copy_in(self.end, &header);
+        self.copy_in(self.end + HEADER_SIZE as u64, text);
         self.end = end;
     }
 
-    /// Copies available bytes, skipping any history evicted before this read.
-    /// Returns the starting byte offset and length of the copy.
-    fn read(&self, cursor: u64, output: &mut [u8]) -> (u64, usize) {
-        let cursor = cursor.max(self.start);
-        let count = output.len().min((self.end - cursor) as usize);
-        let index = Self::index(cursor);
-        let first = count.min(RING_CAPACITY - index);
-        output[..first].copy_from_slice(&self.bytes[index..index + first]);
-        output[first..count].copy_from_slice(&self.bytes[..count - first]);
-        (cursor, count)
+    fn header(&self, position: u64) -> (usize, u16, u64) {
+        let mut header = [0; HEADER_SIZE];
+        self.copy_out(position, &mut header);
+        let len = u16::from_le_bytes(header[..2].try_into().unwrap()) as usize;
+        let priority = u16::from_le_bytes(header[2..4].try_into().unwrap());
+        let usec = u64::from_le_bytes(header[4..].try_into().unwrap());
+        (len, priority, usec)
     }
 
-    /// Converts an absolute byte offset to a position in the backing array.
-    fn index(position: u64) -> usize {
-        position as usize % RING_CAPACITY
+    fn read_text(&self, cursor: &mut Cursor, output: &mut [u8]) -> usize {
+        let mut written = 0;
+        while written < output.len() && cursor.position < self.end {
+            let (len, _, _) = self.header(cursor.position);
+            let count = (len - cursor.offset).min(output.len() - written);
+            let position = cursor.position + (HEADER_SIZE + cursor.offset) as u64;
+            self.copy_out(position, &mut output[written..written + count]);
+            written += count;
+            cursor.offset += count;
+            if cursor.offset == len {
+                cursor.advance(len);
+            }
+        }
+        written
     }
+
+    fn copy_in(&mut self, position: u64, input: &[u8]) {
+        let index = position as usize % RING_CAPACITY;
+        let first = input.len().min(RING_CAPACITY - index);
+        self.bytes[index..index + first].copy_from_slice(&input[..first]);
+        self.bytes[..input.len() - first].copy_from_slice(&input[first..]);
+    }
+
+    fn copy_out(&self, position: u64, output: &mut [u8]) {
+        let index = position as usize % RING_CAPACITY;
+        let first = output.len().min(RING_CAPACITY - index);
+        let count = output.len();
+        output[..first].copy_from_slice(&self.bytes[index..index + first]);
+        output[first..].copy_from_slice(&self.bytes[..count - first]);
+    }
+}
+
+/// Formats one record for journald using the Linux kmsg wire format.
+fn format_record(priority: u16, sequence: u64, usec: u64, text: &[u8], output: &mut [u8]) -> usize {
+    struct Output<'a>(&'a mut [u8]);
+
+    impl fmt::Write for Output<'_> {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            let (head, tail) = core::mem::take(&mut self.0).split_at_mut(text.len());
+            head.copy_from_slice(text.as_bytes());
+            self.0 = tail;
+            Ok(())
+        }
+    }
+
+    let capacity = output.len();
+    let mut output = Output(output);
+    write!(output, "{priority},{sequence},{usec},-;").unwrap();
+    // Omit the native severity glyph. The record header carries the priority.
+    let message = &text[..text.len() - 1];
+    let message = if message
+        .get(0..4)
+        .is_some_and(|prefix| prefix[0] == b'[' && prefix[2..] == *b"] ")
+    {
+        &message[4..]
+    } else {
+        message
+    };
+    for &byte in message {
+        match byte {
+            b' '..=b'~' if byte != b'\\' => {
+                output.write_char(char::from(byte)).unwrap();
+            }
+            _ => write!(output, "\\x{byte:02x}").unwrap(),
+        }
+    }
+    output.write_char('\n').unwrap();
+    capacity - output.0.len()
 }
 
 /// State shared by descriptors that refer to the same open file description.
 /// Read and write operations serialize independently.
 struct OpenLog {
-    cursor: Option<Mutex<u64>>,
+    cursor: Option<Mutex<Cursor>>,
     input: Mutex<PendingLine>,
 }
 
-/// Native implementation of the non-seekable /dev/kmsg character device.
-struct Kmsg;
+/// Non-seekable views of the same kernel log.
+struct Kmsg {
+    records: bool,
+}
 
 impl Kmsg {
     /// Borrows the state for a live open.
@@ -396,7 +500,7 @@ impl Kmsg {
 impl DeviceNodeOps for Kmsg {
     /// Creates a line buffer and starts readable opens at the oldest line.
     fn open(&self, flags: u32) -> Result<usize> {
-        let cursor = (flags & OpenFlags::READ.bits() != 0).then(|| Mutex::new(RING.lock().start));
+        let cursor = (flags & OpenFlags::READ.bits() != 0).then(|| Mutex::new(RING.lock().oldest));
         let open = Box::try_new(OpenLog {
             cursor,
             input: Mutex::new(PendingLine::new()),
@@ -435,11 +539,46 @@ impl DeviceNodeOps for Kmsg {
             let arrival = ARRIVAL.listen();
             {
                 let mut cursor = cursor.lock();
-                let (start, count) = RING.lock().read(*cursor, &mut bytes[..capacity]);
+                let ring = RING.lock();
+                let mut next = *cursor;
+                if next.position < ring.oldest.position {
+                    next = ring.oldest;
+                }
+
+                if self.records && cursor.position < next.position {
+                    *cursor = next;
+                    return Err(Error::BrokenPipe);
+                }
+
+                let count = if next.position == ring.end {
+                    0
+                } else if self.records {
+                    let mut text = [0; LINE_CAPACITY];
+                    let (len, priority, usec) = ring.header(next.position);
+                    ring.copy_out(next.position + HEADER_SIZE as u64, &mut text[..len]);
+                    drop(ring);
+                    let count = format_record(
+                        priority,
+                        next.sequence,
+                        usec,
+                        &text[..len],
+                        &mut bytes[..RECORD_CAPACITY],
+                    );
+                    next.advance(len);
+                    count
+                } else {
+                    let count = ring.read_text(&mut next, &mut bytes[..capacity]);
+                    drop(ring);
+                    count
+                };
+
                 if count != 0 {
+                    if count > capacity {
+                        return Err(Error::InvalidArgument);
+                    }
                     sink.store(0, &bytes[..count])
                         .map_err(|_| Error::InvalidArgument)?;
-                    *cursor = start + count as u64;
+                    *cursor = next;
                     return Ok(count);
                 }
             }
@@ -485,7 +624,7 @@ impl DeviceNodeOps for Kmsg {
             // SAFETY: devfs supplies the live open context.
             let open = unsafe { self.open_log(context) }?;
             let cursor = *open.cursor.as_ref().ok_or(Error::BadFileDescriptor)?.lock();
-            if cursor < RING.lock().end {
+            if cursor.position < RING.lock().end {
                 ready |= input;
             }
         }
@@ -529,14 +668,19 @@ fn wait_for_arrival(arrival: EventListener<'_>) -> Result<()> {
 /// Publishes the root-only kernel log device after devfs is mounted.
 pub(crate) fn register_device() -> Result<()> {
     let devfs = devfs::global()?;
-    devfs.create_device(
-        OwnerId::KERNEL,
-        devfs.root_id(),
-        b"kmsg",
-        DeviceNodeKind::Character,
-        0o600,
-        Arc::new(Kmsg),
-    )?;
+    for (name, records) in [
+        (b"kmsg".as_slice(), false),
+        (b"kmsg-records".as_slice(), true),
+    ] {
+        devfs.create_device(
+            OwnerId::KERNEL,
+            devfs.root_id(),
+            name,
+            DeviceNodeKind::Character,
+            0o600,
+            Arc::new(Kmsg { records }),
+        )?;
+    }
     Ok(())
 }
 
@@ -572,16 +716,22 @@ impl PendingLine {
 
     /// Publishes the buffered line with its optional syslog priority.
     fn flush(&mut self) {
-        let (level, message) = split_priority(&self.bytes[..self.len]);
+        let (level, priority, message) = split_priority(&self.bytes[..self.len]);
         if !message.is_empty() {
-            emit(level, "", format_args!("{}", UserLine(message)));
+            write_message(
+                level,
+                priority,
+                "",
+                None,
+                format_args!("{}", UserLine(message)),
+            );
         }
         self.len = 0;
     }
 }
 
 /// Parses an optional syslog priority prefix used by service managers.
-fn split_priority(bytes: &[u8]) -> (Level, &[u8]) {
+fn split_priority(bytes: &[u8]) -> (Level, u16, &[u8]) {
     if let Some(rest) = bytes.strip_prefix(b"<")
         && let Some(end) = rest.iter().take(5).position(|&byte| byte == b'>')
         && let Ok(digits) = core::str::from_utf8(&rest[..end])
@@ -596,9 +746,15 @@ fn split_priority(bytes: &[u8]) -> (Level, &[u8]) {
             5 | 6 => Level::Info,
             _ => Level::Debug,
         };
-        return (level, &rest[end + 1..]);
+        // Keep the severity, but use LOG_USER for kernel or unknown facilities.
+        let priority = if (8..=191).contains(&priority) {
+            priority
+        } else {
+            8 | (priority & 7)
+        };
+        return (level, priority, &rest[end + 1..]);
     }
-    (Level::Info, bytes)
+    (Level::Info, 8 | Level::Info.syslog_priority(), bytes)
 }
 
 /// A userspace line that may contain invalid UTF-8 or terminal controls.

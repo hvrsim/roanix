@@ -1,0 +1,45 @@
+diff --git systemd-clean/src/locale/localed.c systemd-workdir/src/locale/localed.c
+index 0627445..9d3c49e 100644
+--- systemd-clean/src/locale/localed.c
++++ systemd-workdir/src/locale/localed.c
+@@ -343,6 +343,11 @@ static int method_set_vc_keyboard(sd_bus_message *m, void *userdata, sd_bus_erro
+         if (r < 0)
+                 return bus_log_parse_error(r);
+
++#ifdef __roanix__
++        return sd_bus_error_set_const(error, SD_BUS_ERROR_NOT_SUPPORTED,
++                                      "Roanix uses XKB layouts. Use localectl set-x11-keymap to configure the keyboard.");
++#endif
++
+         vc_context_empty_to_null(&in);
+
+         r = vc_context_verify_and_warn(&in, LOG_ERR, error);
+@@ -460,6 +465,11 @@ static int method_set_x11_keyboard(sd_bus_message *m, void *userdata, sd_bus_err
+         if (r < 0)
+                 return bus_log_parse_error(r);
+
++#ifdef __roanix__
++        /* KMSCon consumes the XKB settings directly. */
++        convert = false;
++#endif
++
+         x11_context_empty_to_null(&in);
+
+         r = x11_context_verify_and_warn(&in, LOG_ERR, error);
+@@ -526,8 +536,16 @@ static int method_set_x11_keyboard(sd_bus_message *m, void *userdata, sd_bus_err
+                 vc_context_replace(&c->vc, &converted);
+
+         r = vconsole_write_data(c);
++#ifdef __roanix__
++        if (r < 0) {
++                c->vc_stat = (struct stat) {};
++                c->x11_stat = (struct stat) {};
++                return sd_bus_error_set_errnof(error, r, "Failed to save XKB settings: %m");
++        }
++#else
+         if (r < 0)
+                 log_warning_errno(r, "Failed to update vconsole.conf, ignoring: %m");
++#endif
+
+         r = x11_write_data(c);
+         if (r < 0)

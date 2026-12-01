@@ -1,6 +1,6 @@
 [Unit]
 Description=Roanix System Initialization
 # The bootstrap mounts the root; the kernel supplies native API filesystems.
-Wants=systemd-udev-trigger.service
-After=systemd-udev-trigger.service
+Wants=systemd-journald.service systemd-udev-trigger.service
+After=systemd-journald.service systemd-udev-trigger.service
 DefaultDependencies=no

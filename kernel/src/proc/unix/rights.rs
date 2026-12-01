@@ -1,10 +1,13 @@
 //! Bounded descriptor transfer without socket ownership cycles.
 //!
-//! Queue entries retain actual open-description ownership, not observer refs.
-//! Unix sockets and epoll sets require a separate cycle policy; signal streams
-//! currently bind to their creating process. None are transferable here.
+//! Queue entries retain open-description ownership. Unix datagram queues can
+//! retain stream sockets, while stream queues cannot retain sockets. Datagram
+//! sockets and epoll sets remain nontransferable to keep ownership acyclic.
 
-use super::super::{Descriptor, DescriptorEntry, Process};
+use super::{
+    super::{Descriptor, DescriptorEntry, Process},
+    Kind,
+};
 use crate::syscall::{Errno, Result};
 use alloc::vec::Vec;
 
@@ -12,7 +15,11 @@ pub(super) const MAX_RIGHTS: usize = 64;
 pub(super) const RIGHT_CHARGE: usize = 64;
 
 impl Process {
-    pub(super) fn capture_rights(&self, fds: &[i32]) -> Result<Vec<DescriptorEntry>> {
+    pub(super) fn capture_rights(
+        &self,
+        fds: &[i32],
+        transport: Kind,
+    ) -> Result<Vec<DescriptorEntry>> {
         if fds.len() > MAX_RIGHTS {
             return Err(Errno::MessageSize);
         }
@@ -34,6 +41,11 @@ impl Process {
                     | Descriptor::EventFd(_)
                     | Descriptor::TimerFd(_)
                     | Descriptor::Inotify(_) => Ok(entry),
+                    Descriptor::Unix(socket)
+                        if transport == Kind::Datagram && socket.kind == Kind::Stream =>
+                    {
+                        Ok(entry)
+                    }
                     _ => Err(Errno::NotSupported),
                 }
             })

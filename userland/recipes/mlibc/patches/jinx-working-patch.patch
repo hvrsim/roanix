@@ -678,10 +678,10 @@ index 0000000..29dd4ad
 +} // namespace mlibc
 diff --git mlibc-workdir/sysdeps/roanix/generic/sysdeps.cpp mlibc-workdir/sysdeps/roanix/generic/sysdeps.cpp
 new file mode 100644
-index 0000000..3529029
+index 0000000..b47ce40
 --- /dev/null
 +++ mlibc-workdir/sysdeps/roanix/generic/sysdeps.cpp
-@@ -0,0 +1,1811 @@
+@@ -0,0 +1,1815 @@
 +#include <dirent.h>
 +#include <errno.h>
 +#include <fcntl.h>
@@ -2488,6 +2488,10 @@ index 0000000..3529029
 +    return syscall_error(roanix_syscall1(ROANIX_SYS_SYSTEM_POWER, action));
 +}
 +
++int Sysdeps<Fsync>::operator()(int fd) {
++    return syscall_error(roanix_syscall1(ROANIX_SYS_FILE_FSYNC, fd));
++}
++
 +void Sysdeps<Sync>::operator()() {
 +    (void) roanix_syscall0(ROANIX_SYS_FILE_SYNC);
 +}
@@ -2579,10 +2583,10 @@ index 0000000..375b4f1
 \ No newline at end of file
 diff --git mlibc-workdir/sysdeps/roanix/include/mlibc/sysdeps.hpp mlibc-workdir/sysdeps/roanix/include/mlibc/sysdeps.hpp
 new file mode 100644
-index 0000000..bb243ff
+index 0000000..003ea1f
 --- /dev/null
 +++ mlibc-workdir/sysdeps/roanix/include/mlibc/sysdeps.hpp
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,194 @@
 +#pragma once
 +
 +#include <mlibc/sysdep-signatures.hpp>
@@ -2760,6 +2764,7 @@ index 0000000..bb243ff
 +    Mount,
 +    Umount2,
 +    Reboot,
++    Fsync,
 +    Sync,
 +    Yield,
 +    Getcpu,
@@ -2815,10 +2820,10 @@ index 0000000..3d0f9a4
 +#endif
 diff --git mlibc-workdir/sysdeps/roanix/include/roanix/syscall.h mlibc-workdir/sysdeps/roanix/include/roanix/syscall.h
 new file mode 100644
-index 0000000..c2ca371
+index 0000000..b84ccda
 --- /dev/null
 +++ mlibc-workdir/sysdeps/roanix/include/roanix/syscall.h
-@@ -0,0 +1,323 @@
+@@ -0,0 +1,324 @@
 +#ifndef ROANIX_SYSCALL_H
 +#define ROANIX_SYSCALL_H
 +
@@ -2939,6 +2944,7 @@ index 0000000..c2ca371
 +    ROANIX_SYS_PROCESS_SET_RE_IDS,
 +    ROANIX_SYS_FILE_FLOCK,
 +    ROANIX_SYS_FILE_FTRUNCATE,
++    ROANIX_SYS_FILE_FSYNC,
 +};
 +
 +enum {

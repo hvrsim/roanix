@@ -164,6 +164,31 @@ index c112f8d..5c45836 100644
  }
  
  int fd_get_diskseq(int fd, uint64_t *ret) {
+diff --git systemd-clean/src/basic/fs-util.c systemd-workdir/src/basic/fs-util.c
+index 4ede324..0de0d4d 100644
+--- systemd-clean/src/basic/fs-util.c
++++ systemd-workdir/src/basic/fs-util.c
+@@ -929,6 +929,20 @@ int posix_fallocate_loop(int fd, uint64_t offset, uint64_t size) {
+         RateLimit rl;
+         int r;
+
++#ifdef __roanix__
++        struct stat st;
++
++        /* Roanix has no preallocation syscall. Extend only beyond EOF so
++         * reopening a journal or its sequence file preserves existing data. */
++        if (offset > INT64_MAX || size > INT64_MAX - offset)
++                return -EFBIG;
++        if (fstat(fd, &st) < 0)
++                return -errno;
++        if ((uint64_t) st.st_size >= offset + size)
++                return 0;
++        return RET_NERRNO(ftruncate(fd, offset + size));
++#endif
++
+         r = posix_fallocate(fd, offset, size); /* returns positive errnos on error */
+         if (r != EINTR)
+                 return -r; /* Let's return negative errnos, like common in our codebase */
 diff --git systemd-clean/src/basic/hashmap.c systemd-workdir/src/basic/hashmap.c
 index 951f63a..8ec1d28 100644
 --- systemd-clean/src/basic/hashmap.c
@@ -180,6 +205,90 @@ index 951f63a..8ec1d28 100644
                  return (void) log_debug("Not cleaning up memory pools, not in main thread.");
  
          r = get_process_threads(0);
+diff --git systemd-clean/src/basic/io-util.c systemd-workdir/src/basic/io-util.c
+index 6bcbef3..77b38bf 100644
+--- systemd-clean/src/basic/io-util.c
++++ systemd-workdir/src/basic/io-util.c
+@@ -1,16 +1,65 @@
+ /* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+ #include <errno.h>
++#include <fcntl.h>
+ #include <limits.h>
+ #include <stdio.h>
+ #include <unistd.h>
+
+ #include "errno-util.h"
++#include "fd-util.h"
+ #include "io-util.h"
+ #include "iovec-util.h"
+ #include "string-util.h"
+ #include "time-util.h"
+
++#ifdef __roanix__
++static int reopen_for_positioned_io(int fd, int access_mode, off_t offset) {
++        _cleanup_close_ int reopened = -EBADF;
++        int flags, opposite_mode = access_mode == O_RDONLY ? O_WRONLY : O_RDONLY;
++
++        if (offset < 0)
++                return -EINVAL;
++
++        flags = fcntl(fd, F_GETFL);
++        if (flags < 0)
++                return -errno;
++        if (FLAGS_SET(flags, O_PATH) || (flags & O_ACCMODE) == opposite_mode)
++                return -EBADF;
++
++        /* /proc/self/fd reopens the same vnode with an independent file offset. */
++        reopened = fd_reopen(fd, access_mode|O_CLOEXEC|O_NONBLOCK|O_NOCTTY);
++        if (reopened < 0)
++                return reopened;
++        if (offset != 0 && lseek(reopened, offset, SEEK_SET) < 0)
++                return -errno;
++
++        return TAKE_FD(reopened);
++}
++#endif
++
++ssize_t fd_pread(int fd, void *buf, size_t size, off_t offset) {
++#ifdef __roanix__
++        _cleanup_close_ int reopened = reopen_for_positioned_io(fd, O_RDONLY, offset);
++        if (reopened < 0)
++                return reopened;
++        return loop_read(reopened, buf, size, false);
++#else
++        return RET_NERRNO(pread(fd, buf, size, offset));
++#endif
++}
++
++ssize_t fd_pwrite(int fd, const void *buf, size_t size, off_t offset) {
++#ifdef __roanix__
++        _cleanup_close_ int reopened = reopen_for_positioned_io(fd, O_WRONLY, offset);
++        if (reopened < 0)
++                return reopened;
++        return RET_NERRNO(write(reopened, buf, size));
++#else
++        return RET_NERRNO(pwrite(fd, buf, size, offset));
++#endif
++}
++
+ int flush_fd(int fd) {
+         int count = 0;
+
+diff --git systemd-clean/src/basic/io-util.h systemd-workdir/src/basic/io-util.h
+index e027c1a..ca1a4cf 100644
+--- systemd-clean/src/basic/io-util.h
++++ systemd-workdir/src/basic/io-util.h
+@@ -12,6 +12,9 @@
+
+ int flush_fd(int fd);
+
++ssize_t fd_pread(int fd, void *buf, size_t size, off_t offset);
++ssize_t fd_pwrite(int fd, const void *buf, size_t size, off_t offset);
++
+ ssize_t loop_read(int fd, void *buf, size_t nbytes, bool do_poll);
+ int loop_read_exact(int fd, void *buf, size_t nbytes, bool do_poll);
+
 diff --git systemd-clean/src/basic/linux/libc-compat.h systemd-workdir/src/basic/linux/libc-compat.h
 index e25cd3f..91f4b57 100644
 --- systemd-clean/src/basic/linux/libc-compat.h
@@ -870,12 +979,12 @@ index e297323..155cf7b 100644
                          _cleanup_free_ char *joined = NULL;
                          FilesystemParseFlags invert_flag = allow_list ? 0 : FILESYSTEM_PARSE_INVERT;
 diff --git systemd-clean/src/core/exec-invoke.c systemd-workdir/src/core/exec-invoke.c
-index 9d636f5..5e833a5 100644
+index 9d636f5..bae77b5 100644
 --- systemd-clean/src/core/exec-invoke.c
 +++ systemd-workdir/src/core/exec-invoke.c
 @@ -550,6 +550,17 @@ static int setup_output(
                  return open_terminal_as(exec_context_tty_path(context), O_WRONLY, fileno);
- 
+
          case EXEC_OUTPUT_KMSG:
 +#ifdef __roanix__
 +        {
@@ -894,7 +1003,7 @@ index 9d636f5..5e833a5 100644
 @@ -1366,6 +1377,56 @@ static bool context_has_no_new_privileges(const ExecContext *c) {
          return context_has_seccomp(c);
  }
- 
+
 +#ifdef __roanix__
 +static int check_native_sandbox(
 +                const ExecContext *context,
@@ -946,12 +1055,12 @@ index 9d636f5..5e833a5 100644
 +#endif
 +
  #if HAVE_SECCOMP
- 
+
  static bool seccomp_allows_drop_privileges(const ExecContext *c) {
 @@ -3545,6 +3606,11 @@ static int setup_keyring(
          if (context->keyring_mode == EXEC_KEYRING_INHERIT)
                  return 0;
- 
+
 +#ifdef __roanix__
 +        return log_exec_error_errno(context, p, SYNTHETIC_ERRNO(EOPNOTSUPP),
 +                                    "Private and shared kernel keyrings are not supported on Roanix.");
@@ -969,41 +1078,34 @@ index 9d636f5..5e833a5 100644
 +#endif
          _cleanup_free_ gid_t *gids_after_pam = NULL;
          int ngids_after_pam = 0;
- 
-@@ -4306,6 +4374,64 @@ int exec_invoke(
- 
+
+@@ -4306,6 +4374,57 @@ int exec_invoke(
+
          LOG_CONTEXT_PUSH_EXEC(context, params);
- 
+
 +        /* Fully privileged command prefixes explicitly bypass sandboxing. */
 +        needs_sandboxing = (params->flags & EXEC_APPLY_SANDBOXING) && !(command->flags & EXEC_COMMAND_FULLY_PRIVILEGED);
 +
 +#ifdef __roanix__
-+        /* Native kmsg is a direct device, without the Linux journal daemon or
-+         * its stream forwarding/namespace protocol. Reject those requests
-+         * before the payload rather than falling back to /dev/null. */
-+        if (context->log_namespace ||
-+            IN_SET(context->std_output, EXEC_OUTPUT_JOURNAL, EXEC_OUTPUT_JOURNAL_AND_CONSOLE,
-+                                       EXEC_OUTPUT_KMSG_AND_CONSOLE)) {
++        if (context->log_namespace) {
 +                *exit_status = EXIT_STDOUT;
 +                return log_exec_error_errno(context, params, SYNTHETIC_ERRNO(EOPNOTSUPP),
-+                                            "Journal, log namespaces, and combined console logging are not supported on Roanix.");
++                                            "Log namespaces are not supported on Roanix.");
 +        }
-+        if (IN_SET(context->std_error, EXEC_OUTPUT_JOURNAL, EXEC_OUTPUT_JOURNAL_AND_CONSOLE,
-+                                      EXEC_OUTPUT_KMSG_AND_CONSOLE)) {
-+                *exit_status = EXIT_STDERR;
++        if (!set_isempty(context->log_filter_allowed_patterns) ||
++            !set_isempty(context->log_filter_denied_patterns)) {
++                *exit_status = EXIT_STDOUT;
 +                return log_exec_error_errno(context, params, SYNTHETIC_ERRNO(EOPNOTSUPP),
-+                                            "Journal and combined console logging are not supported on Roanix.");
++                                            "LogFilterPatterns= requires cgroup extended attributes on Roanix.");
 +        }
 +        if ((context->std_output == EXEC_OUTPUT_KMSG || context->std_error == EXEC_OUTPUT_KMSG) &&
 +            (context->syslog_priority != (LOG_DAEMON|LOG_INFO) ||
 +             context->syslog_identifier || !context->syslog_level_prefix ||
 +             context->n_log_extra_fields > 0 || context->log_level_max >= 0 ||
-+             !set_isempty(context->log_filter_allowed_patterns) ||
-+             !set_isempty(context->log_filter_denied_patterns) ||
 +             context->log_ratelimit.interval > 0 || context->log_ratelimit.burst > 0)) {
 +                *exit_status = context->std_output == EXEC_OUTPUT_KMSG ? EXIT_STDOUT : EXIT_STDERR;
 +                return log_exec_error_errno(context, params, SYNTHETIC_ERRNO(EOPNOTSUPP),
-+                                            "Journal metadata, filtering, and rate limits are not supported by native kmsg.");
++                                            "Journal metadata and rate limits are not supported by native kmsg.");
 +        }
 +        /* Native processes have a fixed root identity and no Linux capability
 +         * sets. Keep the default execution path, but reject requested changes
@@ -1035,10 +1137,10 @@ index 9d636f5..5e833a5 100644
          if (context->std_input == EXEC_INPUT_SOCKET ||
              context->std_output == EXEC_OUTPUT_SOCKET ||
              context->std_error == EXEC_OUTPUT_SOCKET) {
-@@ -4514,6 +4640,14 @@ int exec_invoke(
+@@ -4514,6 +4633,14 @@ int exec_invoke(
                  }
          }
- 
+
 +#ifdef __roanix__
 +        if ((uid_is_valid(uid) && uid != 0) || (gid_is_valid(gid) && gid != 0)) {
 +                *exit_status = uid_is_valid(uid) && uid != 0 ? EXIT_USER : EXIT_GROUP;
@@ -1050,10 +1152,10 @@ index 9d636f5..5e833a5 100644
          /* Initialize user supplementary groups and get SupplementaryGroups= ones */
          r = get_supplementary_groups(context, username, groupname, gid,
                                       &supplementary_gids, &ngids);
-@@ -4748,10 +4882,6 @@ int exec_invoke(
+@@ -4748,10 +4875,6 @@ int exec_invoke(
                  }
          }
- 
+
 -        /* We need sandboxing if the caller asked us to apply it and the command isn't explicitly excepted
 -         * from it. */
 -        needs_sandboxing = (params->flags & EXEC_APPLY_SANDBOXING) && !(command->flags & EXEC_COMMAND_FULLY_PRIVILEGED);
@@ -1061,28 +1163,28 @@ index 9d636f5..5e833a5 100644
          if (params->cgroup_path) {
                  /* If delegation is enabled we'll pass ownership of the cgroup to the user of the new process. On cgroup v1
                   * this is only about systemd's own hierarchy, i.e. not the controller hierarchies, simply because that's not
-@@ -5235,7 +5365,9 @@ int exec_invoke(
+@@ -5235,7 +5358,9 @@ int exec_invoke(
           * and it has O_CLOEXEC set, after all we want it to be closed by the execve(), so that our parent knows we
           * came this far. */
- 
+
 +#ifndef __roanix__
          secure_bits = context->secure_bits;
 +#endif
- 
+
          if (needs_sandboxing) {
                  uint64_t bset;
-@@ -5419,6 +5551,7 @@ int exec_invoke(
+@@ -5419,6 +5544,7 @@ int exec_invoke(
                  }
  #endif
- 
+
 +#ifndef __roanix__
                  /* PR_GET_SECUREBITS is not privileged, while PR_SET_SECUREBITS is. So to suppress potential
                   * EPERMs we'll try not to call PR_SET_SECUREBITS unless necessary. Setting securebits
                   * requires CAP_SETPCAP. */
-@@ -5445,6 +5578,8 @@ int exec_invoke(
+@@ -5445,6 +5571,8 @@ int exec_invoke(
                          }
                  }
- 
+
 +#endif
 +
                  if (context_has_no_new_privileges(context))
@@ -1165,13 +1267,13 @@ index d7564b3..3460e9a 100644
  {{type}}.ProtectHostname,                     config_parse_bool,                                  0,                                  offsetof({{type}}, exec_context.protect_hostname)
  {{type}}.MemoryKSM,                           config_parse_tristate,                              0,                                  offsetof({{type}}, exec_context.memory_ksm)
 diff --git systemd-clean/src/core/load-fragment.c systemd-workdir/src/core/load-fragment.c
-index f34c930..1d47a97 100644
+index f34c930..6b652fe 100644
 --- systemd-clean/src/core/load-fragment.c
 +++ systemd-workdir/src/core/load-fragment.c
 @@ -3612,6 +3612,34 @@ int config_parse_restrict_namespaces(
  }
  #endif
- 
+
 +int config_parse_disabled_sandbox(
 +                const char *unit,
 +                const char *filename,
@@ -1206,7 +1308,7 @@ index f34c930..1d47a97 100644
 @@ -3631,6 +3659,11 @@ int config_parse_restrict_filesystems(
          assert(lvalue);
          assert(rvalue);
- 
+
 +#ifdef __roanix__
 +        return config_parse_disabled_sandbox(unit, filename, line, section, section_line, lvalue,
 +                                             0, rvalue, data, userdata);
@@ -1223,19 +1325,6 @@ index f34c930..1d47a97 100644
                  { config_parse_int,                   "INTEGER" },
                  { config_parse_unsigned,              "UNSIGNED" },
                  { config_parse_iec_size,              "SIZE" },
-@@ -6675,8 +6709,12 @@ int config_parse_log_filter_patterns(
-                                           "Regex pattern invalid, ignoring: %s=%s", lvalue, rvalue);
-         }
- 
-+#ifndef __roanix__
-         if (pattern_compile_and_log(pattern, 0, NULL) < 0)
-                 return 0;
-+#endif
-+        /* Roanix rejects journal filtering in the executor. Preserve the
-+         * request even without PCRE2 instead of silently discarding it. */
- 
-         r = set_put_strdup(is_allowlist ? &c->log_filter_allowed_patterns : &c->log_filter_denied_patterns,
-                            pattern);
 diff --git systemd-clean/src/core/load-fragment.h systemd-workdir/src/core/load-fragment.h
 index 8ac962a..e49b69a 100644
 --- systemd-clean/src/core/load-fragment.h
@@ -1434,7 +1523,7 @@ index b7a1c64..be5e917 100644
          _cleanup_free_ char *overflowuid = NULL, *overflowgid = NULL;
          if (read_one_line_file("/proc/sys/kernel/overflowuid", &overflowuid) >= 0 &&
 diff --git systemd-clean/src/core/unit.c systemd-workdir/src/core/unit.c
-index 0d88f4f..964c8c0 100644
+index 0d88f4f..ddf3d3a 100644
 --- systemd-clean/src/core/unit.c
 +++ systemd-workdir/src/core/unit.c
 @@ -844,6 +844,9 @@ Unit* unit_free(Unit *u) {
@@ -1447,23 +1536,41 @@ index 0d88f4f..964c8c0 100644
          free(u->source_path);
          strv_free(u->dropin_paths);
          free(u->instance);
-@@ -1285,6 +1288,12 @@ int unit_add_exec_dependencies(Unit *u, ExecContext *c) {
+@@ -1202,6 +1205,15 @@ Unit* unit_follow_merge(Unit *u) {
+         return u;
+ }
+
++static bool exec_output_needs_journal(ExecOutput output) {
++#ifndef __roanix__
++        if (output == EXEC_OUTPUT_KMSG)
++                return true;
++#endif
++        return IN_SET(output, EXEC_OUTPUT_JOURNAL, EXEC_OUTPUT_JOURNAL_AND_CONSOLE,
++                      EXEC_OUTPUT_KMSG_AND_CONSOLE);
++}
++
+ int unit_add_exec_dependencies(Unit *u, ExecContext *c) {
+         int r;
+
+@@ -1285,12 +1297,8 @@ int unit_add_exec_dependencies(Unit *u, ExecContext *c) {
                          return r;
          }
- 
-+#ifdef __roanix__
-+        /* Native kmsg opens the kernel device directly. The executor rejects
-+         * journal protocols, so do not pull in Linux journal socket units. */
-+        return 0;
-+#endif
-+
-         if (!IN_SET(c->std_output,
-                     EXEC_OUTPUT_JOURNAL, EXEC_OUTPUT_JOURNAL_AND_CONSOLE,
-                     EXEC_OUTPUT_KMSG, EXEC_OUTPUT_KMSG_AND_CONSOLE) &&
-@@ -1654,6 +1663,15 @@ int unit_load(Unit *u) {
- 
+
+-        if (!IN_SET(c->std_output,
+-                    EXEC_OUTPUT_JOURNAL, EXEC_OUTPUT_JOURNAL_AND_CONSOLE,
+-                    EXEC_OUTPUT_KMSG, EXEC_OUTPUT_KMSG_AND_CONSOLE) &&
+-            !IN_SET(c->std_error,
+-                    EXEC_OUTPUT_JOURNAL, EXEC_OUTPUT_JOURNAL_AND_CONSOLE,
+-                    EXEC_OUTPUT_KMSG, EXEC_OUTPUT_KMSG_AND_CONSOLE) &&
++        if (!exec_output_needs_journal(c->std_output) &&
++            !exec_output_needs_journal(c->std_error) &&
+             !c->log_namespace)
+                 return 0;
+
+@@ -1654,6 +1662,15 @@ int unit_load(Unit *u) {
+
          assert(u->load_state != UNIT_STUB);
- 
+
 +#ifdef __roanix__
 +        const char *sandbox_option = set_first(u->unsupported_sandbox);
 +        if (sandbox_option) {
@@ -1475,11 +1582,11 @@ index 0d88f4f..964c8c0 100644
 +
          if (u->load_state == UNIT_LOADED) {
                  unit_add_to_target_deps_queue(u);
- 
-@@ -1911,6 +1929,10 @@ int unit_start(Unit *u, ActivationDetails *details) {
+
+@@ -1911,6 +1928,10 @@ int unit_start(Unit *u, ActivationDetails *details) {
          if (!unit_type_supported(u->type))
                  return -EOPNOTSUPP;
- 
+
 +        r = unit_check_cgroup_support(u);
 +        if (r < 0)
 +                return r;
@@ -1501,6 +1608,144 @@ index 8a3b812..af70a11 100644
  
          /* Put a ratelimit on unit starting */
          RateLimit start_ratelimit;
+diff --git systemd-clean/src/journal/journald-client.c systemd-workdir/src/journal/journald-client.c
+index 07b903e..3872ad9 100644
+--- systemd-clean/src/journal/journald-client.c
++++ systemd-workdir/src/journal/journald-client.c
+@@ -57,6 +57,10 @@ int client_context_read_log_filter_patterns(ClientContext *c, const char *cgroup
+         if (r < 0)
+                 return log_debug_errno(r, "Failed to get the unit's cgroup path for %s: %m", cgroup);
+
++#ifdef __roanix__
++        return 0; /* The native cgroup filesystem has no extended attributes. */
++#endif
++
+         r = cg_get_xattr_malloc(unit_cgroup, "user.journald_log_filter_patterns", &xattr);
+         if (ERRNO_IS_NEG_XATTR_ABSENT(r)) {
+                 client_set_filtering_patterns(c, NULL, NULL);
+diff --git systemd-clean/src/journal/journald-context.c systemd-workdir/src/journal/journald-context.c
+index c48ad81..70aacaf 100644
+--- systemd-clean/src/journal/journald-context.c
++++ systemd-workdir/src/journal/journald-context.c
+@@ -69,6 +69,9 @@
+ #define CACHE_MAX_MIN 64U
+
+ static size_t cache_max(void) {
++#ifdef __roanix__
++        return CACHE_MAX_FALLBACK;
++#else
+         static size_t cached = -1;
+
+         if (cached == SIZE_MAX) {
+@@ -90,6 +93,7 @@ static size_t cache_max(void) {
+         }
+
+         return cached;
++#endif
+ }
+
+ static int client_context_compare(const void *a, const void *b) {
+diff --git systemd-clean/src/journal/journald-kmsg.c systemd-workdir/src/journal/journald-kmsg.c
+index 8e327b8..4a5d9ba 100644
+--- systemd-clean/src/journal/journald-kmsg.c
++++ systemd-workdir/src/journal/journald-kmsg.c
+@@ -393,7 +393,11 @@ int server_open_dev_kmsg(Server *s) {
+         mode_t mode = O_CLOEXEC|O_NONBLOCK|O_NOCTTY|
+                 (s->read_kmsg ? O_RDWR : O_WRONLY);
+
++#ifdef __roanix__
++        s->dev_kmsg_fd = open(s->read_kmsg ? "/dev/kmsg-records" : "/dev/kmsg", mode);
++#else
+         s->dev_kmsg_fd = open("/dev/kmsg", mode);
++#endif
+         if (s->dev_kmsg_fd < 0) {
+                 log_full_errno(errno == ENOENT ? LOG_DEBUG : LOG_WARNING,
+                                errno, "Failed to open /dev/kmsg for %s access, ignoring: %m", accmode_to_string(mode));
+diff --git systemd-clean/src/journal/journald-native.c systemd-workdir/src/journal/journald-native.c
+index 0600102..a780c3a 100644
+--- systemd-clean/src/journal/journald-native.c
++++ systemd-workdir/src/journal/journald-native.c
+@@ -8,6 +8,7 @@
+
+ #include "alloc-util.h"
+ #include "fd-util.h"
++#include "io-util.h"
+ #include "fs-util.h"
+ #include "iovec-util.h"
+ #include "journal-importer.h"
+@@ -444,9 +445,9 @@ int server_process_native_file(
+         if (!p)
+                 return log_oom();
+
+-        n = pread(fd, p, st.st_size, 0);
++        n = fd_pread(fd, p, st.st_size, 0);
+         if (n < 0)
+-                return log_ratelimit_error_errno(errno, JOURNAL_LOG_RATELIMIT,
++                return log_ratelimit_error_errno(n, JOURNAL_LOG_RATELIMIT,
+                                                  "Failed to read file: %m");
+         if (n > 0)
+                 server_process_native_message(s, p, n, ucred, tv, label, label_len);
+@@ -493,9 +494,11 @@ int server_open_native_socket(Server *s, const char *native_socket) {
+                         log_warning_errno(r, "SO_PASSSEC failed: %m");
+         }
+
++#ifndef __roanix__
+         r = setsockopt_int(s->native_fd, SOL_SOCKET, SO_TIMESTAMP, true);
+         if (r < 0)
+                 return log_error_errno(r, "SO_TIMESTAMP failed: %m");
++#endif
+
+         r = sd_event_add_io(s->event, &s->native_event_source, s->native_fd, EPOLLIN, server_process_datagram, s);
+         if (r < 0)
+diff --git systemd-clean/src/journal/journald-server.c systemd-workdir/src/journal/journald-server.c
+index bebc1e5..f1b14bc 100644
+--- systemd-clean/src/journal/journald-server.c
++++ systemd-workdir/src/journal/journald-server.c
+@@ -2030,8 +2030,14 @@ static int server_open_hostname(Server *s) {
+
+         s->hostname_fd = open("/proc/sys/kernel/hostname",
+                               O_RDONLY|O_CLOEXEC|O_NONBLOCK|O_NOCTTY);
+-        if (s->hostname_fd < 0)
++        if (s->hostname_fd < 0) {
++#ifdef __roanix__
++                /* Hostname metadata is collected separately with gethostname(). */
++                if (errno == ENOENT)
++                        return 0;
++#endif
+                 return log_error_errno(errno, "Failed to open /proc/sys/kernel/hostname: %m");
++        }
+
+         r = sd_event_add_io(s->event, &s->hostname_event_source, s->hostname_fd, 0, dispatch_hostname_change, s);
+         if (r < 0) {
+diff --git systemd-clean/src/journal/journald-stream.c systemd-workdir/src/journal/journald-stream.c
+index b019eda..0a6a3fe 100644
+--- systemd-clean/src/journal/journald-stream.c
++++ systemd-workdir/src/journal/journald-stream.c
+@@ -687,7 +687,7 @@ int stdout_stream_install(Server *s, int fd, StdoutStream **ret) {
+
+         if (mac_selinux_use()) {
+                 r = getpeersec(fd, &stream->label);
+-                if (r < 0 && r != -EOPNOTSUPP)
++                if (r < 0 && !IN_SET(r, -EOPNOTSUPP, -ENOPROTOOPT))
+                         (void) log_ratelimit_warning_errno(r, JOURNAL_LOG_RATELIMIT, "Failed to determine peer security context: %m");
+         }
+
+diff --git systemd-clean/src/journal/journald-syslog.c systemd-workdir/src/journal/journald-syslog.c
+index 811ff1a..74f3050 100644
+--- systemd-clean/src/journal/journald-syslog.c
++++ systemd-workdir/src/journal/journald-syslog.c
+@@ -493,9 +493,11 @@ int server_open_syslog_socket(Server *s, const char *syslog_socket) {
+                         log_warning_errno(r, "SO_PASSSEC failed: %m");
+         }
+
++#ifndef __roanix__
+         r = setsockopt_int(s->syslog_fd, SOL_SOCKET, SO_TIMESTAMP, true);
+         if (r < 0)
+                 return log_error_errno(r, "SO_TIMESTAMP failed: %m");
++#endif
+
+         r = sd_event_add_io(s->event, &s->syslog_event_source, s->syslog_fd, EPOLLIN, server_process_datagram, s);
+         if (r < 0)
 diff --git systemd-clean/src/libsystemd/sd-device/device-monitor.c systemd-workdir/src/libsystemd/sd-device/device-monitor.c
 index d2892c4..34516f5 100644
 --- systemd-clean/src/libsystemd/sd-device/device-monitor.c
@@ -1567,6 +1812,140 @@ index 7aea7d2..ae77eed 100644
          usec_t after_timestamp = now(CLOCK_MONOTONIC);
  
          if (r > 0)
+diff --git systemd-clean/src/libsystemd/sd-journal/journal-file.c systemd-workdir/src/libsystemd/sd-journal/journal-file.c
+index 7e941ed..3cf8b1d 100644
+--- systemd-clean/src/libsystemd/sd-journal/journal-file.c
++++ systemd-workdir/src/libsystemd/sd-journal/journal-file.c
+@@ -22,6 +22,7 @@
+ #include "fs-util.h"
+ #include "gcrypt-util.h"
+ #include "id128-util.h"
++#include "io-util.h"
+ #include "journal-authenticate.h"
+ #include "journal-def.h"
+ #include "journal-file.h"
+@@ -435,9 +436,9 @@ static int journal_file_init_header(
+         } else
+                 h.seqnum_id = h.file_id;
+
+-        k = pwrite(f->fd, &h, sizeof(h), 0);
++        k = fd_pwrite(f->fd, &h, sizeof(h), 0);
+         if (k < 0)
+-                return -errno;
++                return k;
+         if (k != sizeof(h))
+                 return -EIO;
+
+@@ -1157,9 +1158,9 @@ int journal_file_read_object_header(JournalFile *f, ObjectType type, uint64_t of
+                                        journal_object_type_to_string(type), offset);
+
+         /* This will likely read too much data but it avoids having to call pread() twice. */
+-        n = pread(f->fd, &o, sizeof(o), offset);
++        n = fd_pread(f->fd, &o, sizeof(o), offset);
+         if (n < 0)
+-                return log_debug_errno(errno, "Failed to read journal %s object at offset: %" PRIu64,
++                return log_debug_errno(n, "Failed to read journal %s object at offset: %" PRIu64,
+                                        journal_object_type_to_string(type), offset);
+
+         if ((size_t) n < sizeof(o.object))
+@@ -4165,7 +4166,9 @@ int journal_file_open(
+                  * file systems maintain for each file, but the API to query this is very new, hence let's emulate this
+                  * via extended attributes. If extended attributes are not supported we'll just skip this, and rely
+                  * solely on mtime/atime/ctime of the file. */
++#ifndef __roanix__
+                 (void) fd_setcrtime(f->fd, 0);
++#endif
+
+                 r = journal_file_init_header(f, file_flags, template);
+                 if (r < 0)
+diff --git systemd-clean/src/libsystemd/sd-journal/journal-vacuum.c systemd-workdir/src/libsystemd/sd-journal/journal-vacuum.c
+index 829edb3..85c56f9 100644
+--- systemd-clean/src/libsystemd/sd-journal/journal-vacuum.c
++++ systemd-workdir/src/libsystemd/sd-journal/journal-vacuum.c
+@@ -11,6 +11,7 @@
+ #include "fd-util.h"
+ #include "format-util.h"
+ #include "fs-util.h"
++#include "io-util.h"
+ #include "journal-def.h"
+ #include "journal-file.h"
+ #include "journal-internal.h"
+@@ -116,9 +117,9 @@ static int journal_file_empty(int dir_fd, const char *name) {
+                 return 1;
+
+         /* If the number of entries is empty, we consider it empty, too */
+-        n = pread(fd, &n_entries, sizeof(n_entries), offsetof(Header, n_entries));
++        n = fd_pread(fd, &n_entries, sizeof(n_entries), offsetof(Header, n_entries));
+         if (n < 0)
+-                return -errno;
++                return n;
+         if (n != sizeof(n_entries))
+                 return -EIO;
+
+diff --git systemd-clean/src/libsystemd/sd-journal/journal-verify.c systemd-workdir/src/libsystemd/sd-journal/journal-verify.c
+index 0fb9334..b4af07b 100644
+--- systemd-clean/src/libsystemd/sd-journal/journal-verify.c
++++ systemd-workdir/src/libsystemd/sd-journal/journal-verify.c
+@@ -831,7 +831,7 @@ int journal_file_verify(
+         MMapFileDescriptor *cache_data_fd = NULL, *cache_entry_fd = NULL, *cache_entry_array_fd = NULL;
+         unsigned i;
+         bool found_last = false;
+-        const char *tmp_dir = NULL;
++        const char *scratch_dir = NULL;
+         MMapCache *m;
+
+ #if HAVE_GCRYPT
+@@ -852,25 +852,30 @@ int journal_file_verify(
+         } else if (JOURNAL_HEADER_SEALED(f->header))
+                 return -ENOKEY;
+
+-        r = var_tmp_dir(&tmp_dir);
++#ifdef __roanix__
++        /* The verification scratch files also need writable shared mappings. */
++        r = tmp_dir(&scratch_dir);
++#else
++        r = var_tmp_dir(&scratch_dir);
++#endif
+         if (r < 0) {
+                 log_error_errno(r, "Failed to determine temporary directory: %m");
+                 goto fail;
+         }
+
+-        data_fd = open_tmpfile_unlinkable(tmp_dir, O_RDWR | O_CLOEXEC);
++        data_fd = open_tmpfile_unlinkable(scratch_dir, O_RDWR | O_CLOEXEC);
+         if (data_fd < 0) {
+                 r = log_error_errno(data_fd, "Failed to create data file: %m");
+                 goto fail;
+         }
+
+-        entry_fd = open_tmpfile_unlinkable(tmp_dir, O_RDWR | O_CLOEXEC);
++        entry_fd = open_tmpfile_unlinkable(scratch_dir, O_RDWR | O_CLOEXEC);
+         if (entry_fd < 0) {
+                 r = log_error_errno(entry_fd, "Failed to create entry file: %m");
+                 goto fail;
+         }
+
+-        entry_array_fd = open_tmpfile_unlinkable(tmp_dir, O_RDWR | O_CLOEXEC);
++        entry_array_fd = open_tmpfile_unlinkable(scratch_dir, O_RDWR | O_CLOEXEC);
+         if (entry_array_fd < 0) {
+                 r = log_error_errno(entry_array_fd,
+                                     "Failed to create entry array file: %m");
+diff --git systemd-clean/src/libsystemd/sd-journal/sd-journal.c systemd-workdir/src/libsystemd/sd-journal/sd-journal.c
+index 858aeca..1bb3ff1 100644
+--- systemd-clean/src/libsystemd/sd-journal/sd-journal.c
++++ systemd-workdir/src/libsystemd/sd-journal/sd-journal.c
+@@ -2037,6 +2037,11 @@ static void directory_watch(sd_journal *j, Directory *m, int fd, uint32_t mask)
+         if (j->inotify_fd < 0) /* Not watching at all? */
+                 return;
+
++#ifdef __roanix__
++        /* Roanix inotify rejects this output-only event in a watch mask. */
++        mask &= ~IN_UNMOUNT;
++#endif
++
+         m->wd = inotify_add_watch_fd(j->inotify_fd, fd, mask);
+         if (m->wd < 0) {
+                 log_debug_errno(m->wd, "Failed to watch journal directory '%s', ignoring: %m", m->path);
 diff --git systemd-clean/src/login/logind-button.c systemd-workdir/src/login/logind-button.c
 index f980ea5..d5fd004 100644
 --- systemd-clean/src/login/logind-button.c

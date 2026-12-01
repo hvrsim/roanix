@@ -199,7 +199,7 @@ crate::syscall_handler! {
             process.address_space().read_user(VirtAddr::new(word(&header, 40)), &mut numbers).map_err(map_memory_error)?;
         }
         let numbers = numbers.as_chunks::<4>().0.iter().map(|fd| i32::from_ne_bytes(*fd)).collect::<Vec<_>>();
-        let rights = process.capture_rights(&numbers)?;
+        let rights = process.capture_rights(&numbers, target.kind)?;
         let (iov, total) = vectors(&process, word(&header, 8), word(&header, 16))?;
         if total > MAX_MESSAGE && !target.is_stream() { return Err(Errno::MessageSize); }
         let mut data = alloc::vec![0; total.min(MAX_MESSAGE)]; let mut offset = 0;

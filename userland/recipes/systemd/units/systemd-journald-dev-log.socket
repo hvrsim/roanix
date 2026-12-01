@@ -1,0 +1,11 @@
+[Unit]
+Description=Syslog Socket
+DefaultDependencies=no
+IgnoreOnIsolate=yes
+
+[Socket]
+ListenDatagram=/run/systemd/journal/dev-log
+Symlinks=/dev/log
+PassCredentials=yes
+SocketMode=0666
+Service=systemd-journald.service

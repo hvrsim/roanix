@@ -1,0 +1,17 @@
+[Unit]
+Description=Journal Service
+DefaultDependencies=no
+Requires=systemd-journald.socket systemd-journald-dev-log.socket
+After=systemd-journald.socket systemd-journald-dev-log.socket
+Before=sysinit.target
+IgnoreOnIsolate=yes
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/systemd/systemd-journald
+Sockets=systemd-journald.socket systemd-journald-dev-log.socket
+FileDescriptorStoreMax=4224
+FileDescriptorStorePreserve=yes
+StandardOutput=null
+Restart=always
+RestartSec=1s
